@@ -3,7 +3,7 @@
 use als_core::key::{parse_scan_code, ScanCode};
 
 pub const USAGE: &str = "\
-als-probe: диагностика раскладок клавиатуры Windows (этап 0)
+als-probe: диагностика раскладок клавиатуры Windows (этапы 0 и 1)
 
 Использование:
   als-probe layouts
@@ -18,15 +18,29 @@ als-probe: диагностика раскладок клавиатуры Window
       --shift      считать Shift нажатым
       --caps-lock  считать CapsLock включённым
       --extended   extended-клавиша (префикс 0xE0)
+  als-probe hook [--duration <секунды>]
+      Диагностика WH_KEYBOARD_LL: на ограниченное время устанавливает
+      низкоуровневый клавиатурный hook, считает события по типам (key down,
+      key up, system key down, system key up) и выводит только итоговые
+      счётчики. Клавиши, символы и scan codes не читаются, события не
+      блокируются и не сохраняются.
+      --duration  длительность в секундах, 1..=300 (по умолчанию 10)
   als-probe help
       Эта справка.
 
-Программа только читает сведения о раскладках и окнах. Хуки, SendInput,
-смена раскладки и чтение содержимого окон не используются.
+Программа читает сведения о раскладках и окнах; команда hook лишь считает
+количество клавиатурных событий. SendInput, смена раскладки и чтение
+содержимого окон не используются.
 ";
 
 /// Предельная задержка для `foreground --delay`, секунд.
 const MAX_DELAY_SECS: u64 = 3600;
+
+/// Длительность `hook` по умолчанию, секунд.
+const DEFAULT_HOOK_SECS: u64 = 10;
+
+/// Предельная длительность `hook --duration`, секунд.
+const MAX_HOOK_SECS: u64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -34,6 +48,7 @@ pub enum Command {
     Layouts,
     Foreground { delay_secs: u64 },
     Translate(TranslateArgs),
+    Hook { duration_secs: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +74,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
         "foreground" => parse_foreground(rest),
         "translate" => parse_translate(rest),
+        "hook" => parse_hook(rest),
         other => Err(format!("неизвестная команда: {other}")),
     }
 }
@@ -95,6 +111,37 @@ fn parse_delay(value: &str) -> Result<u64, String> {
         .map_err(|_| format!("задержка «{value}» не является целым числом секунд"))?;
     if seconds > MAX_DELAY_SECS {
         return Err(format!("задержка не должна превышать {MAX_DELAY_SECS} с"));
+    }
+    Ok(seconds)
+}
+
+fn parse_hook(rest: &[String]) -> Result<Command, String> {
+    let mut duration_secs = DEFAULT_HOOK_SECS;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--duration" {
+            let value = iter
+                .next()
+                .ok_or("после --duration нужно указать число секунд")?;
+            duration_secs = parse_hook_duration(value)?;
+        } else if let Some(value) = arg.strip_prefix("--duration=") {
+            duration_secs = parse_hook_duration(value)?;
+        } else {
+            return Err(format!("неизвестный аргумент: {arg}"));
+        }
+    }
+    Ok(Command::Hook { duration_secs })
+}
+
+fn parse_hook_duration(value: &str) -> Result<u64, String> {
+    let seconds: u64 = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("длительность «{value}» не является целым числом секунд"))?;
+    if !(1..=MAX_HOOK_SECS).contains(&seconds) {
+        return Err(format!(
+            "длительность должна быть в диапазоне 1..={MAX_HOOK_SECS} с"
+        ));
     }
     Ok(seconds)
 }
@@ -174,6 +221,27 @@ mod tests {
         assert!(parse(&args(&["foreground", "--delay"])).is_err());
         assert!(parse(&args(&["foreground", "--delay", "x"])).is_err());
         assert!(parse(&args(&["foreground", "--delay", "99999"])).is_err());
+    }
+
+    #[test]
+    fn parses_hook_duration() {
+        assert_eq!(
+            parse(&args(&["hook"])),
+            Ok(Command::Hook { duration_secs: 10 })
+        );
+        assert_eq!(
+            parse(&args(&["hook", "--duration", "5"])),
+            Ok(Command::Hook { duration_secs: 5 })
+        );
+        assert_eq!(
+            parse(&args(&["hook", "--duration=300"])),
+            Ok(Command::Hook { duration_secs: 300 })
+        );
+        assert!(parse(&args(&["hook", "--duration"])).is_err());
+        assert!(parse(&args(&["hook", "--duration", "x"])).is_err());
+        assert!(parse(&args(&["hook", "--duration", "0"])).is_err());
+        assert!(parse(&args(&["hook", "--duration", "301"])).is_err());
+        assert!(parse(&args(&["hook", "--bogus"])).is_err());
     }
 
     #[test]

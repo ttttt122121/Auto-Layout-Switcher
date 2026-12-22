@@ -7,6 +7,7 @@ use std::time::Duration;
 use als_core::hkl::{format_hkl, format_word, high_word, langid};
 use als_core::key::build_key_state;
 use als_core::translate::{format_units, format_units_hex, TranslateOutcome};
+use als_win::hook::run_keyboard_hook_diagnostic;
 use als_win::{
     foreground_info, installed_layouts, translate_scan_code, InstalledLayout, KeyTranslation,
 };
@@ -22,6 +23,7 @@ pub fn execute(command: Command) -> Result<(), String> {
         Command::Layouts => layouts(),
         Command::Foreground { delay_secs } => foreground(delay_secs),
         Command::Translate(args) => translate(&args),
+        Command::Hook { duration_secs } => hook(duration_secs),
     }
 }
 
@@ -90,6 +92,24 @@ fn foreground(delay_secs: u64) -> Result<(), String> {
         }
         None => println!("focus: у потока foreground-окна нет элемента с фокусом"),
     }
+    Ok(())
+}
+
+fn hook(duration_secs: u64) -> Result<(), String> {
+    println!("WH_KEYBOARD_LL будет установлен на {duration_secs} с.");
+    println!("Нажимайте клавиши в любых окнах. Считается только количество событий по типам;");
+    println!("клавиши, символы и scan codes не читаются и не сохраняются.");
+    let _ = std::io::stdout().flush();
+
+    let counts = run_keyboard_hook_diagnostic(Duration::from_secs(duration_secs))
+        .map_err(|e| e.to_string())?;
+
+    println!("Hook снят.");
+    println!("key_down={}", counts.key_down);
+    println!("key_up={}", counts.key_up);
+    println!("sys_key_down={}", counts.sys_key_down);
+    println!("sys_key_up={}", counts.sys_key_up);
+    println!("total={}", counts.total());
     Ok(())
 }
 
