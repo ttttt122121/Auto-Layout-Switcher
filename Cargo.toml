@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/als-core",
+    "crates/als-win",
+    "apps/als-probe",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+
+[workspace.dependencies]
+als-core = { path = "crates/als-core" }
+als-win = { path = "crates/als-win" }
+# Единственная внешняя зависимость проекта на этапе 0: официальные биндинги Microsoft.
+# Включены только функциональные флаги, нужные для раскладок и окон (сетевых нет).
+
+[workspace.dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]

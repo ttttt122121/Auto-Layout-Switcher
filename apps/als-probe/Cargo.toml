@@ -1,0 +1,13 @@
+[package]
+name = "als-probe"
+description = "Временная диагностическая программа Auto Layout Switcher (этап 0)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+als-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+als-win.workspace = true
