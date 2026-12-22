@@ -77,7 +77,9 @@ pub fn installed_layouts() -> Result<Vec<InstalledLayout>, WinError> {
     // Вызов без буфера возвращает число раскладок.
     let count = unsafe { GetKeyboardLayoutList(None) };
     if count <= 0 {
-        return Err(last_os_error("GetKeyboardLayoutList (запрос числа раскладок)"));
+        return Err(last_os_error(
+            "GetKeyboardLayoutList (запрос числа раскладок)",
+        ));
     }
 
     let mut buffer = vec![HKL(std::ptr::null_mut()); count as usize];
@@ -120,8 +122,7 @@ pub fn foreground_info() -> Result<Option<ForegroundInfo>, WinError> {
     }
 
     let mut process_id: u32 = 0;
-    let thread_id =
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id as *mut u32)) };
+    let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id as *mut u32)) };
     if thread_id == 0 {
         return Err(last_os_error("GetWindowThreadProcessId (foreground-окно)"));
     }

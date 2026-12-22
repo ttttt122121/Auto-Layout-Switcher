@@ -109,7 +109,9 @@ fn parse_translate(rest: &[String]) -> Result<Command, String> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--scan-code" => {
-                let value = iter.next().ok_or("после --scan-code нужно указать значение")?;
+                let value = iter
+                    .next()
+                    .ok_or("после --scan-code нужно указать значение")?;
                 scan_code = Some(parse_scan_code(value).map_err(|e| e.to_string())?);
             }
             "--shift" => shift = true,

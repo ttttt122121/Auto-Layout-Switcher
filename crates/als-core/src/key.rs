@@ -156,7 +156,10 @@ mod tests {
     fn rejects_zero_and_out_of_range() {
         assert_eq!(parse_scan_code("0"), Err(ScanCodeError::Zero));
         assert_eq!(parse_scan_code("0x00"), Err(ScanCodeError::Zero));
-        assert_eq!(parse_scan_code("0x100"), Err(ScanCodeError::OutOfRange(0x100)));
+        assert_eq!(
+            parse_scan_code("0x100"),
+            Err(ScanCodeError::OutOfRange(0x100))
+        );
         assert_eq!(parse_scan_code("256"), Err(ScanCodeError::OutOfRange(256)));
     }
 
