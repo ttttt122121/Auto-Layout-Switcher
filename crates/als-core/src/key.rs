@@ -10,6 +10,24 @@ pub const VK_SHIFT: usize = 0x10;
 pub const VK_CAPITAL: usize = 0x14;
 /// Индекс виртуальной клавиши левый Shift.
 pub const VK_LSHIFT: usize = 0xA0;
+/// Индекс виртуальной клавиши правый Shift.
+pub const VK_RSHIFT: usize = 0xA1;
+/// Индекс общей виртуальной клавиши Ctrl.
+pub const VK_CONTROL: usize = 0x11;
+/// Индекс виртуальной клавиши левый Ctrl.
+pub const VK_LCONTROL: usize = 0xA2;
+/// Индекс виртуальной клавиши правый Ctrl.
+pub const VK_RCONTROL: usize = 0xA3;
+/// Индекс общей виртуальной клавиши Alt.
+pub const VK_MENU: usize = 0x12;
+/// Индекс виртуальной клавиши левый Alt.
+pub const VK_LMENU: usize = 0xA4;
+/// Индекс виртуальной клавиши правый Alt.
+pub const VK_RMENU: usize = 0xA5;
+/// Индекс виртуальной клавиши левый Win.
+pub const VK_LWIN: usize = 0x5B;
+/// Индекс виртуальной клавиши правый Win.
+pub const VK_RWIN: usize = 0x5C;
 
 /// Бит «клавиша нажата» в элементе массива состояния.
 const KEY_DOWN: u8 = 0x80;
@@ -118,6 +136,39 @@ pub fn build_key_state(shift: bool, caps_lock: bool) -> [u8; 256] {
         state[VK_LSHIFT] = KEY_DOWN;
     }
     if caps_lock {
+        state[VK_CAPITAL] = KEY_TOGGLED;
+    }
+    state
+}
+
+/// Строит массив состояния клавиатуры из снимка [`Modifiers`].
+///
+/// Удерживаемые клавиши получают бит `0x80`, CapsLock — бит переключателя
+/// `0x01`. Левая и правая стороны сохраняются раздельно; общие `VK_SHIFT`,
+/// `VK_CONTROL` и `VK_MENU` выставляются, если зажата хотя бы одна сторона.
+/// Значения передаются как есть: AltGr не определяется, Ctrl и правый Alt не
+/// объединяются и не добавляются друг к другу. Остальные элементы равны нулю.
+pub fn build_key_state_from_modifiers(modifiers: &Modifiers) -> [u8; 256] {
+    let mut state = [0u8; 256];
+
+    let mut hold = |index: usize, pressed: bool| {
+        if pressed {
+            state[index] = KEY_DOWN;
+        }
+    };
+    hold(VK_LSHIFT, modifiers.left_shift);
+    hold(VK_RSHIFT, modifiers.right_shift);
+    hold(VK_SHIFT, modifiers.left_shift || modifiers.right_shift);
+    hold(VK_LCONTROL, modifiers.left_ctrl);
+    hold(VK_RCONTROL, modifiers.right_ctrl);
+    hold(VK_CONTROL, modifiers.left_ctrl || modifiers.right_ctrl);
+    hold(VK_LMENU, modifiers.left_alt);
+    hold(VK_RMENU, modifiers.right_alt);
+    hold(VK_MENU, modifiers.left_alt || modifiers.right_alt);
+    hold(VK_LWIN, modifiers.left_win);
+    hold(VK_RWIN, modifiers.right_win);
+
+    if modifiers.caps_lock {
         state[VK_CAPITAL] = KEY_TOGGLED;
     }
     state
@@ -372,5 +423,169 @@ mod tests {
         let debug = format!("{stroke:?}");
         assert_eq!(debug, "KeyStroke(..)");
         assert!(!debug.contains("35") && !debug.contains("23") && !debug.contains("shift"));
+    }
+
+    fn nonzero(state: &[u8; 256]) -> Vec<(usize, u8)> {
+        state
+            .iter()
+            .enumerate()
+            .filter(|(_, &b)| b != 0)
+            .map(|(i, &b)| (i, b))
+            .collect()
+    }
+
+    #[test]
+    fn modifier_state_is_empty_for_no_modifiers() {
+        let state = build_key_state_from_modifiers(&Modifiers::default());
+        assert_eq!(state, [0u8; 256]);
+    }
+
+    #[test]
+    fn modifier_state_single_modifiers() {
+        let cases: [(Modifiers, Vec<(usize, u8)>); 8] = [
+            (
+                Modifiers {
+                    left_shift: true,
+                    ..Modifiers::default()
+                },
+                vec![(VK_SHIFT, 0x80), (VK_LSHIFT, 0x80)],
+            ),
+            (
+                Modifiers {
+                    right_shift: true,
+                    ..Modifiers::default()
+                },
+                vec![(VK_SHIFT, 0x80), (VK_RSHIFT, 0x80)],
+            ),
+            (
+                Modifiers {
+                    left_ctrl: true,
+                    ..Modifiers::default()
+                },
+                vec![(VK_CONTROL, 0x80), (VK_LCONTROL, 0x80)],
+            ),
+            (
+                Modifiers {
+                    right_ctrl: true,
+                    ..Modifiers::default()
+                },
+                vec![(VK_CONTROL, 0x80), (VK_RCONTROL, 0x80)],
+            ),
+            (
+                Modifiers {
+                    left_alt: true,
+                    ..Modifiers::default()
+                },
+                vec![(VK_MENU, 0x80), (VK_LMENU, 0x80)],
+            ),
+            (
+                Modifiers {
+                    right_alt: true,
+                    ..Modifiers::default()
+                },
+                vec![(VK_MENU, 0x80), (VK_RMENU, 0x80)],
+            ),
+            (
+                Modifiers {
+                    left_win: true,
+                    ..Modifiers::default()
+                },
+                vec![(VK_LWIN, 0x80)],
+            ),
+            (
+                Modifiers {
+                    right_win: true,
+                    ..Modifiers::default()
+                },
+                vec![(VK_RWIN, 0x80)],
+            ),
+        ];
+        for (modifiers, expected) in cases {
+            let state = build_key_state_from_modifiers(&modifiers);
+            assert_eq!(nonzero(&state), expected);
+        }
+    }
+
+    #[test]
+    fn modifier_state_both_shifts() {
+        let state = build_key_state_from_modifiers(&Modifiers {
+            left_shift: true,
+            right_shift: true,
+            ..Modifiers::default()
+        });
+        assert_eq!(
+            nonzero(&state),
+            vec![(VK_SHIFT, 0x80), (VK_LSHIFT, 0x80), (VK_RSHIFT, 0x80)]
+        );
+    }
+
+    #[test]
+    fn modifier_state_ctrl_and_right_alt_keep_both_without_altgr() {
+        let state = build_key_state_from_modifiers(&Modifiers {
+            left_ctrl: true,
+            right_alt: true,
+            ..Modifiers::default()
+        });
+        assert_eq!(state[VK_LCONTROL], 0x80);
+        assert_eq!(state[VK_CONTROL], 0x80);
+        assert_eq!(state[VK_RMENU], 0x80);
+        assert_eq!(state[VK_MENU], 0x80);
+        // Правый Ctrl и левый Alt не подставляются.
+        assert_eq!(state[VK_RCONTROL], 0);
+        assert_eq!(state[VK_LMENU], 0);
+        assert_eq!(nonzero(&state).len(), 4);
+    }
+
+    #[test]
+    fn modifier_state_caps_lock_is_toggle_bit_only() {
+        let state = build_key_state_from_modifiers(&Modifiers {
+            caps_lock: true,
+            ..Modifiers::default()
+        });
+        assert_eq!(nonzero(&state), vec![(VK_CAPITAL, 0x01)]);
+    }
+
+    #[test]
+    fn modifier_state_all_modifiers() {
+        let state = build_key_state_from_modifiers(&Modifiers {
+            left_shift: true,
+            right_shift: true,
+            left_ctrl: true,
+            right_ctrl: true,
+            left_alt: true,
+            right_alt: true,
+            left_win: true,
+            right_win: true,
+            caps_lock: true,
+        });
+        let expected = vec![
+            (VK_SHIFT, 0x80),
+            (VK_CONTROL, 0x80),
+            (VK_MENU, 0x80),
+            (VK_CAPITAL, 0x01),
+            (VK_LWIN, 0x80),
+            (VK_RWIN, 0x80),
+            (VK_LSHIFT, 0x80),
+            (VK_RSHIFT, 0x80),
+            (VK_LCONTROL, 0x80),
+            (VK_RCONTROL, 0x80),
+            (VK_LMENU, 0x80),
+            (VK_RMENU, 0x80),
+        ];
+        let mut actual = nonzero(&state);
+        let mut expected_sorted = expected;
+        actual.sort();
+        expected_sorted.sort();
+        assert_eq!(actual, expected_sorted);
+    }
+
+    #[test]
+    fn modifier_state_matches_legacy_builder_for_shift_and_caps() {
+        let from_modifiers = build_key_state_from_modifiers(&Modifiers {
+            left_shift: true,
+            caps_lock: true,
+            ..Modifiers::default()
+        });
+        assert_eq!(from_modifiers, build_key_state(true, true));
     }
 }

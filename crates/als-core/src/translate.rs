@@ -63,6 +63,89 @@ pub fn classify(returned: i32, buffer: &[u16]) -> Result<TranslateOutcome, Trans
     }
 }
 
+/// Причина, по которой результат нельзя безопасно свести к одному символу.
+///
+/// Варианты не содержат данных: символы и кодовые единицы вводимого текста
+/// чувствительны, поэтому ни `Debug`, ни `Display` их не раскрывают.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveCharError {
+    /// Клавиша не дала символа ([`TranslateOutcome::NoCharacter`]).
+    NoCharacter,
+    /// Мёртвая клавиша; в этой версии не поддерживается.
+    DeadKey,
+    /// `Text` без единиц UTF-16.
+    EmptyText,
+    /// `Text` содержит несколько Unicode scalar values.
+    MultipleCharacters,
+    /// `Text` не является корректной UTF-16 (непарный суррогат и т. п.).
+    InvalidUtf16,
+    /// Единственный символ — управляющий (`char::is_control()`).
+    ControlCharacter,
+}
+
+impl ResolveCharError {
+    /// `true`, если результат есть, но однозначно свести его к одному обычному
+    /// символу нельзя (пусто, несколько символов, неверная UTF-16, управляющий).
+    pub fn is_ambiguous_or_invalid(self) -> bool {
+        !matches!(self, Self::NoCharacter | Self::DeadKey)
+    }
+}
+
+impl fmt::Display for ResolveCharError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::NoCharacter => "клавиша не дала символа",
+            Self::DeadKey => "мёртвые клавиши не поддерживаются",
+            Self::EmptyText => "результат не содержит кодовых единиц",
+            Self::MultipleCharacters => "результат содержит несколько символов",
+            Self::InvalidUtf16 => "результат не является корректной UTF-16",
+            Self::ControlCharacter => "результат — управляющий символ",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for ResolveCharError {}
+
+/// Строго сводит результат преобразования клавиши к одному `char`.
+///
+/// Успех только для `Text` ровно с одним Unicode scalar value: одной кодовой
+/// единицей либо корректной суррогатной парой. Пробел возвращается как пробел.
+/// Нормализация и обрезка не выполняются, результаты нескольких клавиш не
+/// склеиваются. Управляющие символы (`char::is_control()`, включая `U+0000`)
+/// отклоняются. `NoCharacter` и `DeadKey` дают одноимённые ошибки; пустой
+/// `Text`, несколько символов и любая некорректная UTF-16 — остальные.
+pub fn resolve_single_char(outcome: &TranslateOutcome) -> Result<char, ResolveCharError> {
+    let units = match outcome {
+        TranslateOutcome::NoCharacter => return Err(ResolveCharError::NoCharacter),
+        TranslateOutcome::DeadKey { .. } => return Err(ResolveCharError::DeadKey),
+        TranslateOutcome::Text { units } => units,
+    };
+
+    let mut decoded = char::decode_utf16(units.iter().copied());
+    let first = match decoded.next() {
+        None => return Err(ResolveCharError::EmptyText),
+        Some(Err(_)) => return Err(ResolveCharError::InvalidUtf16),
+        Some(Ok(c)) => c,
+    };
+
+    // Остаток проверяется целиком: некорректная UTF-16 важнее «нескольких».
+    let mut extra = false;
+    for item in decoded {
+        match item {
+            Ok(_) => extra = true,
+            Err(_) => return Err(ResolveCharError::InvalidUtf16),
+        }
+    }
+    if extra {
+        return Err(ResolveCharError::MultipleCharacters);
+    }
+    if first.is_control() {
+        return Err(ResolveCharError::ControlCharacter);
+    }
+    Ok(first)
+}
+
 /// Кодовые единицы в шестнадцатеричном виде, например `0071` или `D83D DE00`.
 pub fn format_units_hex(units: &[u16]) -> String {
     units
@@ -229,6 +312,161 @@ mod tests {
         assert_eq!(format_units_hex(&[0x0071]), "0071");
         assert_eq!(format_units_hex(&[0xD83D, 0xDE00]), "D83D DE00");
         assert_eq!(format_units_hex(&[]), "");
+    }
+
+    fn text(units: &[u16]) -> TranslateOutcome {
+        TranslateOutcome::Text {
+            units: units.to_vec(),
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_no_character() {
+        assert_eq!(
+            resolve_single_char(&TranslateOutcome::NoCharacter),
+            Err(ResolveCharError::NoCharacter)
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_dead_key() {
+        for units in [vec![0x00B4], vec![0x0301, 0x0308], vec![]] {
+            assert_eq!(
+                resolve_single_char(&TranslateOutcome::DeadKey { units }),
+                Err(ResolveCharError::DeadKey)
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_accepts_single_ascii() {
+        assert_eq!(resolve_single_char(&text(&[0x0071])), Ok('q'));
+    }
+
+    #[test]
+    fn resolve_accepts_cyrillic_and_ukrainian() {
+        assert_eq!(resolve_single_char(&text(&[0x0439])), Ok('й'));
+        assert_eq!(resolve_single_char(&text(&[0x0457])), Ok('ї'));
+        assert_eq!(resolve_single_char(&text(&[0x0491])), Ok('ґ'));
+    }
+
+    #[test]
+    fn resolve_accepts_valid_surrogate_pair() {
+        assert_eq!(resolve_single_char(&text(&[0xD83D, 0xDE00])), Ok('😀'));
+    }
+
+    #[test]
+    fn resolve_rejects_several_ascii() {
+        assert_eq!(
+            resolve_single_char(&text(&[0x0061, 0x0062])),
+            Err(ResolveCharError::MultipleCharacters)
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_several_unicode_scalars() {
+        assert_eq!(
+            resolve_single_char(&text(&[0x0439, 0x0457])),
+            Err(ResolveCharError::MultipleCharacters)
+        );
+        assert_eq!(
+            resolve_single_char(&text(&[0xD83D, 0xDE00, 0x0061])),
+            Err(ResolveCharError::MultipleCharacters)
+        );
+        assert_eq!(
+            resolve_single_char(&text(&[0xD83D, 0xDE00, 0xD83D, 0xDE01])),
+            Err(ResolveCharError::MultipleCharacters)
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_empty_text() {
+        assert_eq!(
+            resolve_single_char(&text(&[])),
+            Err(ResolveCharError::EmptyText)
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_unpaired_surrogates() {
+        for units in [
+            &[0xD800][..],
+            &[0xDC00][..],
+            &[0xDE00, 0xD83D][..],
+            &[0x0061, 0xD800][..],
+            &[0xD800, 0x0061][..],
+            &[0xD83D, 0xDE00, 0xDC00][..],
+        ] {
+            assert_eq!(
+                resolve_single_char(&text(units)),
+                Err(ResolveCharError::InvalidUtf16),
+                "{units:04X?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_control_characters() {
+        for unit in [0x0000, 0x0008, 0x000D, 0x001B, 0x007F, 0x0085] {
+            assert_eq!(
+                resolve_single_char(&text(&[unit])),
+                Err(ResolveCharError::ControlCharacter),
+                "{unit:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_keeps_space_as_space() {
+        assert_eq!(resolve_single_char(&text(&[0x0020])), Ok(' '));
+    }
+
+    #[test]
+    fn resolve_does_not_normalize_or_trim() {
+        // Комбинируемый знак отдельно — всё равно один scalar, без нормализации.
+        assert_eq!(resolve_single_char(&text(&[0x0301])), Ok('\u{0301}'));
+        // Пробел с символом не обрезается, а считается двумя символами.
+        assert_eq!(
+            resolve_single_char(&text(&[0x0020, 0x0061])),
+            Err(ResolveCharError::MultipleCharacters)
+        );
+        // «e» + комбинируемый акцент не склеивается в «é».
+        assert_eq!(
+            resolve_single_char(&text(&[0x0065, 0x0301])),
+            Err(ResolveCharError::MultipleCharacters)
+        );
+    }
+
+    #[test]
+    fn resolve_errors_are_distinguishable() {
+        assert!(!ResolveCharError::NoCharacter.is_ambiguous_or_invalid());
+        assert!(!ResolveCharError::DeadKey.is_ambiguous_or_invalid());
+        for error in [
+            ResolveCharError::EmptyText,
+            ResolveCharError::MultipleCharacters,
+            ResolveCharError::InvalidUtf16,
+            ResolveCharError::ControlCharacter,
+        ] {
+            assert!(error.is_ambiguous_or_invalid());
+        }
+    }
+
+    #[test]
+    fn resolve_errors_do_not_leak_text() {
+        let error = resolve_single_char(&text(&[0x0061, 0x0062])).unwrap_err();
+        assert_eq!(format!("{error:?}"), "MultipleCharacters");
+        assert_eq!(error.to_string(), "результат содержит несколько символов");
+    }
+
+    #[test]
+    fn resolve_does_not_change_classify() {
+        let buffer = [0x0061, 0x0062, 0, 0, 0, 0, 0, 0];
+        let outcome = classify(2, &buffer).unwrap();
+        assert_eq!(outcome, text(&[0x0061, 0x0062]));
+        assert_eq!(
+            resolve_single_char(&outcome),
+            Err(ResolveCharError::MultipleCharacters)
+        );
     }
 
     #[test]
