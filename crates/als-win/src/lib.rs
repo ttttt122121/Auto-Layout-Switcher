@@ -17,10 +17,12 @@ use std::fmt;
 use std::mem::size_of;
 
 use als_core::key::{build_key_state_from_modifiers, KeyStroke, ScanCode};
+use als_core::keyed::BufferedWord;
 use als_core::translate::{
     classify, resolve_single_char, ResolveCharError, TranslateError, TranslateOutcome,
     UNIT_BUFFER_LEN,
 };
+use als_core::typing::{TypingAdapter, TypingEvent};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, GetKeyboardLayoutList, MapVirtualKeyExW, ToUnicodeEx, HKL,
@@ -306,6 +308,22 @@ pub fn translate_keystroke_to_char(
     let key_state = build_key_state_from_modifiers(&stroke.modifiers);
     let result = translate_scan_code(layout, stroke.scan_code, stroke.extended, &key_state);
     resolve_key_translation(result.translation)
+}
+
+/// Обрабатывает одно событие вызывающего слоя C3 для явно переданной раскладки.
+///
+/// Для [`TypingEvent::Character`] вызывает [`translate_keystroke_to_char`]; любая
+/// ошибка преобразования инвалидирует слово внутри `adapter`, а пробел
+/// завершает его. Остальные события передаются без обращения к Windows API.
+/// Возвращает слово, завершённое этим событием. Реальные события hook сюда не
+/// подключены: вызывающий код пока передаёт только синтетические или явно
+/// заданные нажатия.
+pub fn handle_typing_event(
+    adapter: &mut TypingAdapter,
+    layout: &InstalledLayout,
+    event: TypingEvent,
+) -> Option<BufferedWord> {
+    adapter.handle_with(event, |stroke| translate_keystroke_to_char(layout, stroke))
 }
 
 #[cfg(test)]
