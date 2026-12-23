@@ -3,7 +3,7 @@
 use als_core::key::{parse_scan_code, ScanCode};
 
 pub const USAGE: &str = "\
-als-probe: диагностика раскладок клавиатуры Windows (этапы 0 и 1)
+als-probe: диагностика раскладок клавиатуры Windows (этапы 0–2)
 
 Использование:
   als-probe layouts
@@ -25,12 +25,21 @@ als-probe: диагностика раскладок клавиатуры Window
       счётчики. Клавиши, символы и scan codes не читаются, события не
       блокируются и не сохраняются.
       --duration  длительность в секундах, 1..=300 (по умолчанию 10)
+  als-probe focus-safety [--delay <секунды>]
+      Классифицирует элемент с клавиатурным фокусом по классу и стилю окна:
+      Protected (стандартный EDIT с ES_PASSWORD), StandardEdit (стандартный
+      EDIT без ES_PASSWORD) или Unknown (тип неизвестен или сведения
+      недоступны). Выводит состояние, HWND и имя класса. Для Unknown любая
+      будущая обработка ввода запрещена. Текст элемента и заголовок окна
+      не читаются.
+      --delay  как у foreground: время переключиться в проверяемое окно.
   als-probe help
       Эта справка.
 
 Программа читает сведения о раскладках и окнах; команда hook лишь считает
-количество клавиатурных событий. SendInput, смена раскладки и чтение
-содержимого окон не используются.
+количество клавиатурных событий; команда focus-safety читает только класс
+и стиль окна. SendInput, смена раскладки и чтение текста и содержимого окон
+не используются.
 ";
 
 /// Предельная задержка для `foreground --delay`, секунд.
@@ -49,6 +58,7 @@ pub enum Command {
     Foreground { delay_secs: u64 },
     Translate(TranslateArgs),
     Hook { duration_secs: u64 },
+    FocusSafety { delay_secs: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +85,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "foreground" => parse_foreground(rest),
         "translate" => parse_translate(rest),
         "hook" => parse_hook(rest),
+        "focus-safety" => parse_focus_safety(rest),
         other => Err(format!("неизвестная команда: {other}")),
     }
 }
@@ -144,6 +155,24 @@ fn parse_hook_duration(value: &str) -> Result<u64, String> {
         ));
     }
     Ok(seconds)
+}
+
+fn parse_focus_safety(rest: &[String]) -> Result<Command, String> {
+    let mut delay_secs = 0;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--delay" {
+            let value = iter
+                .next()
+                .ok_or("после --delay нужно указать число секунд")?;
+            delay_secs = parse_delay(value)?;
+        } else if let Some(value) = arg.strip_prefix("--delay=") {
+            delay_secs = parse_delay(value)?;
+        } else {
+            return Err(format!("неизвестный аргумент: {arg}"));
+        }
+    }
+    Ok(Command::FocusSafety { delay_secs })
 }
 
 fn parse_translate(rest: &[String]) -> Result<Command, String> {
@@ -242,6 +271,27 @@ mod tests {
         assert!(parse(&args(&["hook", "--duration", "0"])).is_err());
         assert!(parse(&args(&["hook", "--duration", "301"])).is_err());
         assert!(parse(&args(&["hook", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_focus_safety() {
+        assert_eq!(
+            parse(&args(&["focus-safety"])),
+            Ok(Command::FocusSafety { delay_secs: 0 })
+        );
+        assert_eq!(
+            parse(&args(&["focus-safety", "--delay", "5"])),
+            Ok(Command::FocusSafety { delay_secs: 5 })
+        );
+        assert_eq!(
+            parse(&args(&["focus-safety", "--delay=7"])),
+            Ok(Command::FocusSafety { delay_secs: 7 })
+        );
+        assert!(parse(&args(&["focus-safety", "--delay"])).is_err());
+        assert!(parse(&args(&["focus-safety", "--delay", "x"])).is_err());
+        assert!(parse(&args(&["focus-safety", "--delay", "99999"])).is_err());
+        assert!(parse(&args(&["focus-safety", "--bogus"])).is_err());
+        assert!(parse(&args(&["focus-safety", "extra"])).is_err());
     }
 
     #[test]

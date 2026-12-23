@@ -4,9 +4,11 @@ use std::io::Write;
 use std::thread;
 use std::time::Duration;
 
+use als_core::focus::FocusSafety;
 use als_core::hkl::{format_hkl, format_word, high_word, langid};
 use als_core::key::build_key_state;
 use als_core::translate::{format_units, format_units_hex, TranslateOutcome};
+use als_win::focus::focus_safety as read_focus_safety;
 use als_win::hook::run_keyboard_hook_diagnostic;
 use als_win::{
     foreground_info, installed_layouts, translate_scan_code, InstalledLayout, KeyTranslation,
@@ -24,6 +26,7 @@ pub fn execute(command: Command) -> Result<(), String> {
         Command::Foreground { delay_secs } => foreground(delay_secs),
         Command::Translate(args) => translate(&args),
         Command::Hook { duration_secs } => hook(duration_secs),
+        Command::FocusSafety { delay_secs } => focus_safety(delay_secs),
     }
 }
 
@@ -110,6 +113,40 @@ fn hook(duration_secs: u64) -> Result<(), String> {
     println!("sys_key_down={}", counts.sys_key_down);
     println!("sys_key_up={}", counts.sys_key_up);
     println!("total={}", counts.total());
+    Ok(())
+}
+
+fn focus_safety(delay_secs: u64) -> Result<(), String> {
+    if delay_secs > 0 {
+        println!("Через {delay_secs} с будет проверен элемент с фокусом; переключитесь на нужное.");
+        let _ = std::io::stdout().flush();
+        thread::sleep(Duration::from_secs(delay_secs));
+    }
+
+    let report = read_focus_safety();
+
+    println!("state={}", report.safety.as_str());
+    match report.focus_hwnd {
+        Some(hwnd) => println!("focus_hwnd=0x{hwnd:X}"),
+        None => println!("focus_hwnd: недоступен"),
+    }
+    match &report.class_name {
+        Some(class_name) => println!("class_name={class_name}"),
+        None => println!("class_name: недоступен"),
+    }
+    if let Some(style) = report.style {
+        println!("window_style=0x{style:08X}");
+    }
+    if let Some(note) = &report.note {
+        println!("details: {note}");
+    }
+
+    if report.safety == FocusSafety::Unknown {
+        if report.class_name.is_some() && report.note.is_none() {
+            println!("Элемент не является стандартным EDIT, его тип неизвестен.");
+        }
+        println!("Состояние Unknown: любая будущая обработка ввода в этом элементе запрещена.");
+    }
     Ok(())
 }
 
