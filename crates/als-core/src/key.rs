@@ -1,5 +1,6 @@
 //! Физическая клавиша: scan code и состояние клавиатуры для тестового
-//! преобразования.
+//! преобразования, а также абстрактное описание одного нажатия
+//! ([`KeyStroke`]) со снимком модификаторов ([`Modifiers`]).
 
 use std::fmt;
 
@@ -120,6 +121,57 @@ pub fn build_key_state(shift: bool, caps_lock: bool) -> [u8; 256] {
         state[VK_CAPITAL] = KEY_TOGGLED;
     }
     state
+}
+
+/// Снимок модификаторов на момент нажатия клавиши.
+///
+/// Левая и правая стороны хранятся раздельно, как их сообщила система. Модель
+/// ничего не выводит из этих признаков: AltGr не определяется, Ctrl+Alt не
+/// объединяются, `caps_lock` — состояние переключателя (включён/выключен), а не
+/// удержание клавиши. Решение о смысле комбинаций принимает вызывающий код.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub left_shift: bool,
+    pub right_shift: bool,
+    pub left_ctrl: bool,
+    pub right_ctrl: bool,
+    pub left_alt: bool,
+    pub right_alt: bool,
+    pub left_win: bool,
+    pub right_win: bool,
+    pub caps_lock: bool,
+}
+
+/// Одно нажатие физической клавиши: scan code, признак префикса `0xE0` и
+/// снимок модификаторов.
+///
+/// `extended = true` соответствует только префиксу `0xE0`; префикс `0xE1`
+/// (например, Pause) не моделируется, и такое нажатие вызывающему коду следует
+/// считать неописуемым (инвалидировать слово).
+///
+/// Последовательность нажатий отражает ввод, поэтому `Debug` скрывает все поля.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct KeyStroke {
+    pub scan_code: ScanCode,
+    pub extended: bool,
+    pub modifiers: Modifiers,
+}
+
+impl KeyStroke {
+    pub fn new(scan_code: ScanCode, extended: bool, modifiers: Modifiers) -> Self {
+        Self {
+            scan_code,
+            extended,
+            modifiers,
+        }
+    }
+}
+
+impl fmt::Debug for KeyStroke {
+    /// Scan code, префикс и модификаторы намеренно скрыты.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyStroke(..)")
+    }
 }
 
 #[cfg(test)]
@@ -243,5 +295,82 @@ mod tests {
         assert_eq!(state[VK_LSHIFT], 0x80);
         assert_eq!(state[VK_CAPITAL], 0);
         assert_eq!(state.iter().filter(|&&b| b != 0).count(), 2);
+    }
+
+    #[test]
+    fn modifiers_default_to_nothing_pressed() {
+        assert_eq!(
+            Modifiers::default(),
+            Modifiers {
+                left_shift: false,
+                right_shift: false,
+                left_ctrl: false,
+                right_ctrl: false,
+                left_alt: false,
+                right_alt: false,
+                left_win: false,
+                right_win: false,
+                caps_lock: false,
+            }
+        );
+    }
+
+    #[test]
+    fn left_and_right_modifiers_are_distinct() {
+        let left = Modifiers {
+            left_shift: true,
+            ..Modifiers::default()
+        };
+        let right = Modifiers {
+            right_shift: true,
+            ..Modifiers::default()
+        };
+        let both = Modifiers {
+            left_shift: true,
+            right_shift: true,
+            ..Modifiers::default()
+        };
+        assert_ne!(left, right);
+        assert_ne!(left, both);
+        assert_ne!(right, both);
+    }
+
+    #[test]
+    fn key_stroke_keeps_all_fields_and_is_copy() {
+        let modifiers = Modifiers {
+            left_ctrl: true,
+            right_alt: true,
+            caps_lock: true,
+            ..Modifiers::default()
+        };
+        let stroke = KeyStroke::new(ScanCode::new(0x1D).unwrap(), true, modifiers);
+        let copy = stroke;
+        assert_eq!(stroke, copy);
+        assert_eq!(copy.scan_code.value(), 0x1D);
+        assert!(copy.extended);
+        assert_eq!(copy.modifiers, modifiers);
+    }
+
+    #[test]
+    fn key_stroke_equality_depends_on_extended_flag_and_scan_code() {
+        let scan = ScanCode::new(0x10).unwrap();
+        let plain = KeyStroke::new(scan, false, Modifiers::default());
+        assert_ne!(plain, KeyStroke::new(scan, true, Modifiers::default()));
+        assert_ne!(
+            plain,
+            KeyStroke::new(ScanCode::new(0x11).unwrap(), false, Modifiers::default())
+        );
+    }
+
+    #[test]
+    fn key_stroke_debug_hides_everything() {
+        let modifiers = Modifiers {
+            left_shift: true,
+            ..Modifiers::default()
+        };
+        let stroke = KeyStroke::new(ScanCode::new(0x23).unwrap(), true, modifiers);
+        let debug = format!("{stroke:?}");
+        assert_eq!(debug, "KeyStroke(..)");
+        assert!(!debug.contains("35") && !debug.contains("23") && !debug.contains("shift"));
     }
 }
