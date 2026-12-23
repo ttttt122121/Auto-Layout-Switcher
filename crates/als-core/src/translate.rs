@@ -148,7 +148,25 @@ mod tests {
     }
 
     #[test]
+    fn negative_keeps_multi_unit_dead_key() {
+        let buffer = [0x0301, 0x0308, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            classify(-2, &buffer),
+            Ok(TranslateOutcome::DeadKey {
+                units: vec![0x0301, 0x0308]
+            })
+        );
+    }
+
+    #[test]
     fn rejects_length_beyond_buffer() {
+        assert_eq!(
+            classify(1, &[]),
+            Err(TranslateError {
+                reported: 1,
+                capacity: 0
+            })
+        );
         assert_eq!(
             classify(9, &[0; 8]),
             Err(TranslateError {
@@ -203,6 +221,7 @@ mod tests {
     #[test]
     fn formats_several_chars_separated_by_space() {
         assert_eq!(format_units(&[0x0061, 0x0062]), "'a' U+0061 'b' U+0062");
+        assert_eq!(format_units(&[]), "");
     }
 
     #[test]
@@ -210,5 +229,17 @@ mod tests {
         assert_eq!(format_units_hex(&[0x0071]), "0071");
         assert_eq!(format_units_hex(&[0xD83D, 0xDE00]), "D83D DE00");
         assert_eq!(format_units_hex(&[]), "");
+    }
+
+    #[test]
+    fn formats_translate_error() {
+        assert_eq!(
+            TranslateError {
+                reported: 9,
+                capacity: 8
+            }
+            .to_string(),
+            "ToUnicodeEx вернула 9, что не помещается в буфер из 8 единиц"
+        );
     }
 }

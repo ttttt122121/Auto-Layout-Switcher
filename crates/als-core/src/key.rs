@@ -173,6 +173,33 @@ mod tests {
             parse_scan_code("0xE11D"),
             Err(ScanCodeError::PrefixedValue(0xE11D))
         );
+        assert_eq!(
+            parse_scan_code("0xE000"),
+            Err(ScanCodeError::PrefixedValue(0xE000))
+        );
+        // Без второго байта 0xE0 — допустимое однобайтовое значение.
+        assert_eq!(parse_scan_code("0xE0").unwrap().value(), 0xE0);
+    }
+
+    #[test]
+    fn formats_error_messages() {
+        assert_eq!(ScanCodeError::Empty.to_string(), "scan code не указан");
+        assert_eq!(
+            ScanCodeError::NotANumber("abc".to_string()).to_string(),
+            "scan code «abc» не является числом (пример: 0x10 или 16)"
+        );
+        assert_eq!(
+            ScanCodeError::Zero.to_string(),
+            "scan code не может быть равен нулю"
+        );
+        assert_eq!(
+            ScanCodeError::PrefixedValue(0xE010).to_string(),
+            "значение 0xE010 содержит префикс; укажите scan code без префикса и добавьте --extended"
+        );
+        assert_eq!(
+            ScanCodeError::OutOfRange(0x100).to_string(),
+            "scan code 256 вне диапазона 1..=255 (0x01..=0xFF)"
+        );
     }
 
     #[test]
@@ -207,5 +234,14 @@ mod tests {
         let state = build_key_state(false, true);
         assert_eq!(state[VK_SHIFT], 0);
         assert_eq!(state[VK_CAPITAL], 0x01);
+    }
+
+    #[test]
+    fn key_state_shift_without_caps() {
+        let state = build_key_state(true, false);
+        assert_eq!(state[VK_SHIFT], 0x80);
+        assert_eq!(state[VK_LSHIFT], 0x80);
+        assert_eq!(state[VK_CAPITAL], 0);
+        assert_eq!(state.iter().filter(|&&b| b != 0).count(), 2);
     }
 }

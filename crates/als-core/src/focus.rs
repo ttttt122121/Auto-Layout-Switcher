@@ -81,6 +81,10 @@ mod tests {
             classify_focus(Some("EDIT"), Some(0x5001_0000 | ES_PASSWORD)),
             FocusSafety::Protected
         );
+        assert_eq!(
+            classify_focus(Some("EDIT"), Some(u32::MAX)),
+            FocusSafety::Protected
+        );
     }
 
     #[test]
@@ -91,6 +95,10 @@ mod tests {
         );
         assert_eq!(
             classify_focus(Some("EDIT"), Some(0)),
+            FocusSafety::StandardEdit
+        );
+        assert_eq!(
+            classify_focus(Some("EDIT"), Some(u32::MAX & !ES_PASSWORD)),
             FocusSafety::StandardEdit
         );
     }
@@ -131,6 +139,8 @@ mod tests {
             "Edit1",
             "EditX",
             "",
+            " EDIT",
+            "EDIT ",
         ] {
             // Ни наличие, ни отсутствие бита 0x20 не делают их распознанными.
             assert_eq!(

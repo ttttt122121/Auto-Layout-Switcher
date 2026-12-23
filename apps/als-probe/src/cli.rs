@@ -224,6 +224,7 @@ mod tests {
         assert_eq!(parse(&args(&["layouts"])), Ok(Command::Layouts));
         assert_eq!(parse(&args(&["help"])), Ok(Command::Help));
         assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
+        assert_eq!(parse(&args(&["-h"])), Ok(Command::Help));
     }
 
     #[test]
@@ -247,9 +248,21 @@ mod tests {
             parse(&args(&["foreground", "--delay=7"])),
             Ok(Command::Foreground { delay_secs: 7 })
         );
+        assert_eq!(
+            parse(&args(&["foreground", "--delay=3600"])),
+            Ok(Command::Foreground { delay_secs: 3600 })
+        );
+        assert_eq!(
+            parse(&args(&["foreground", "--delay=0"])),
+            Ok(Command::Foreground { delay_secs: 0 })
+        );
         assert!(parse(&args(&["foreground", "--delay"])).is_err());
         assert!(parse(&args(&["foreground", "--delay", "x"])).is_err());
         assert!(parse(&args(&["foreground", "--delay", "99999"])).is_err());
+        assert!(parse(&args(&["foreground", "--delay", "3601"])).is_err());
+        assert!(parse(&args(&["foreground", "--delay="])).is_err());
+        assert!(parse(&args(&["foreground", "--delay", "-1"])).is_err());
+        assert!(parse(&args(&["foreground", "--bogus"])).is_err());
     }
 
     #[test]
@@ -266,10 +279,17 @@ mod tests {
             parse(&args(&["hook", "--duration=300"])),
             Ok(Command::Hook { duration_secs: 300 })
         );
+        assert_eq!(
+            parse(&args(&["hook", "--duration", "1"])),
+            Ok(Command::Hook { duration_secs: 1 })
+        );
         assert!(parse(&args(&["hook", "--duration"])).is_err());
         assert!(parse(&args(&["hook", "--duration", "x"])).is_err());
         assert!(parse(&args(&["hook", "--duration", "0"])).is_err());
         assert!(parse(&args(&["hook", "--duration", "301"])).is_err());
+        assert!(parse(&args(&["hook", "--duration=0"])).is_err());
+        assert!(parse(&args(&["hook", "--duration=301"])).is_err());
+        assert!(parse(&args(&["hook", "--duration="])).is_err());
         assert!(parse(&args(&["hook", "--bogus"])).is_err());
     }
 
@@ -287,9 +307,20 @@ mod tests {
             parse(&args(&["focus-safety", "--delay=7"])),
             Ok(Command::FocusSafety { delay_secs: 7 })
         );
+        assert_eq!(
+            parse(&args(&["focus-safety", "--delay=3600"])),
+            Ok(Command::FocusSafety { delay_secs: 3600 })
+        );
+        assert_eq!(
+            parse(&args(&["focus-safety", "--delay=0"])),
+            Ok(Command::FocusSafety { delay_secs: 0 })
+        );
         assert!(parse(&args(&["focus-safety", "--delay"])).is_err());
         assert!(parse(&args(&["focus-safety", "--delay", "x"])).is_err());
         assert!(parse(&args(&["focus-safety", "--delay", "99999"])).is_err());
+        assert!(parse(&args(&["focus-safety", "--delay", "3601"])).is_err());
+        assert!(parse(&args(&["focus-safety", "--delay="])).is_err());
+        assert!(parse(&args(&["focus-safety", "--delay", "-1"])).is_err());
         assert!(parse(&args(&["focus-safety", "--bogus"])).is_err());
         assert!(parse(&args(&["focus-safety", "extra"])).is_err());
     }
@@ -310,6 +341,23 @@ mod tests {
             parse(&args(&["translate", "--shift", "--scan-code=16"])),
             Ok(expected)
         );
+
+        let all_flags = Command::Translate(TranslateArgs {
+            scan_code: ScanCode::new(0x1D).unwrap(),
+            extended: true,
+            shift: true,
+            caps_lock: true,
+        });
+        assert_eq!(
+            parse(&args(&[
+                "translate",
+                "--extended",
+                "--caps-lock",
+                "--shift",
+                "--scan-code=0x1D"
+            ])),
+            Ok(all_flags)
+        );
     }
 
     #[test]
@@ -317,6 +365,10 @@ mod tests {
         assert!(parse(&args(&["translate"])).is_err());
         assert!(parse(&args(&["translate", "--scan-code"])).is_err());
         assert!(parse(&args(&["translate", "--scan-code", "0"])).is_err());
+        assert!(parse(&args(&["translate", "--scan-code=0"])).is_err());
+        assert!(parse(&args(&["translate", "--scan-code="])).is_err());
+        assert!(parse(&args(&["translate", "--scan-code", "0x100"])).is_err());
+        assert!(parse(&args(&["translate", "--scan-code", "0xE010"])).is_err());
         assert!(parse(&args(&["translate", "--scan-code", "0x10", "--bogus"])).is_err());
     }
 }

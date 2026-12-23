@@ -60,4 +60,13 @@ mod tests {
     fn formats_word_with_four_digits() {
         assert_eq!(format_word(0x9), "0x0009");
     }
+
+    #[test]
+    fn masks_words_at_full_range() {
+        let raw = u64::MAX;
+        assert_eq!(langid(raw), 0xFFFF);
+        assert_eq!(high_word(raw), 0xFFFF);
+        assert_eq!(format_word(0xFFFF), "0xFFFF");
+        assert_eq!(format_hkl(0), "0x0000000000000000");
+    }
 }

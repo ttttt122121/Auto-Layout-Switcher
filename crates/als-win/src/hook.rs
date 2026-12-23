@@ -219,3 +219,30 @@ impl Drop for TimerGuard {
         let _ = unsafe { KillTimer(None, self.id) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::KeyboardEventCounts;
+
+    #[test]
+    fn total_sums_all_event_types() {
+        let counts = KeyboardEventCounts {
+            key_down: 5,
+            key_up: 3,
+            sys_key_down: 1,
+            sys_key_up: 1,
+        };
+        assert_eq!(counts.total(), 10);
+    }
+
+    #[test]
+    fn total_saturates_instead_of_overflowing() {
+        let counts = KeyboardEventCounts {
+            key_down: u64::MAX,
+            key_up: 1,
+            sys_key_down: 1,
+            sys_key_up: 1,
+        };
+        assert_eq!(counts.total(), u64::MAX);
+    }
+}
