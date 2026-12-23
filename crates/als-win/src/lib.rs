@@ -16,8 +16,11 @@ pub mod hook;
 use std::fmt;
 use std::mem::size_of;
 
-use als_core::key::ScanCode;
-use als_core::translate::{classify, TranslateError, TranslateOutcome, UNIT_BUFFER_LEN};
+use als_core::key::{build_key_state_from_modifiers, KeyStroke, ScanCode};
+use als_core::translate::{
+    classify, resolve_single_char, ResolveCharError, TranslateError, TranslateOutcome,
+    UNIT_BUFFER_LEN,
+};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, GetKeyboardLayoutList, MapVirtualKeyExW, ToUnicodeEx, HKL,
@@ -237,5 +240,190 @@ pub fn translate_scan_code(
     LayoutKeyResult {
         virtual_key: Some(virtual_key),
         translation,
+    }
+}
+
+/// Причина, по которой одно нажатие не удалось свести к одному символу.
+///
+/// Варианты не содержат введённый символ или содержимое буфера, поэтому
+/// `Debug` и `Display` их не раскрывают. Любая ошибка означает, что текущее
+/// слово следует инвалидировать.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyStrokeCharError {
+    /// `MapVirtualKeyExW` не сопоставила scan code виртуальной клавише.
+    NoVirtualKey,
+    /// `ToUnicodeEx` вернула длину, не помещающуюся в буфер.
+    Translate(TranslateError),
+    /// Результат нельзя строго свести к одному допустимому символу.
+    Resolve(ResolveCharError),
+}
+
+impl fmt::Display for KeyStrokeCharError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoVirtualKey => {
+                f.write_str("MapVirtualKeyExW не сопоставила scan code виртуальной клавише")
+            }
+            Self::Translate(error) => write!(f, "{error}"),
+            Self::Resolve(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for KeyStrokeCharError {}
+
+/// Сводит итог `translate_scan_code` к одному символу.
+///
+/// Чистая функция без вызовов Windows API: используется публичным адаптером
+/// [`translate_keystroke_to_char`] и тестируется отдельно.
+fn resolve_key_translation(translation: KeyTranslation) -> Result<char, KeyStrokeCharError> {
+    match translation {
+        KeyTranslation::NoVirtualKey => Err(KeyStrokeCharError::NoVirtualKey),
+        KeyTranslation::Unexpected(error) => Err(KeyStrokeCharError::Translate(error)),
+        KeyTranslation::Translated(outcome) => {
+            resolve_single_char(&outcome).map_err(KeyStrokeCharError::Resolve)
+        }
+    }
+}
+
+/// Преобразует одно нажатие [`KeyStroke`] в один Unicode-символ для явно
+/// переданной установленной раскладки.
+///
+/// Состояние клавиатуры строится из `stroke.modifiers` через
+/// [`build_key_state_from_modifiers`] с сохранением раздельных левой и правой
+/// сторон; AltGr не определяется. Существующая [`translate_scan_code`]
+/// вызывает `MapVirtualKeyExW` и `ToUnicodeEx` с флагом 4, после чего результат
+/// строго сводится к одному символу через [`resolve_single_char`]. Dead keys,
+/// несколько символов, некорректная UTF-16 и управляющие символы не
+/// объединяются и не подменяются: любая ошибка означает инвалидацию слова.
+///
+/// Раскладка не выбирается автоматически: используется только `layout`.
+/// Реальные события hook в эту функцию не передаются.
+pub fn translate_keystroke_to_char(
+    layout: &InstalledLayout,
+    stroke: &KeyStroke,
+) -> Result<char, KeyStrokeCharError> {
+    let key_state = build_key_state_from_modifiers(&stroke.modifiers);
+    let result = translate_scan_code(layout, stroke.scan_code, stroke.extended, &key_state);
+    resolve_key_translation(result.translation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(units: &[u16]) -> KeyTranslation {
+        KeyTranslation::Translated(TranslateOutcome::Text {
+            units: units.to_vec(),
+        })
+    }
+
+    #[test]
+    fn no_virtual_key_is_an_error() {
+        assert_eq!(
+            resolve_key_translation(KeyTranslation::NoVirtualKey),
+            Err(KeyStrokeCharError::NoVirtualKey)
+        );
+    }
+
+    #[test]
+    fn translate_error_is_preserved() {
+        let error = TranslateError {
+            reported: 9,
+            capacity: 8,
+        };
+        assert_eq!(
+            resolve_key_translation(KeyTranslation::Unexpected(error.clone())),
+            Err(KeyStrokeCharError::Translate(error))
+        );
+    }
+
+    #[test]
+    fn no_character_is_a_resolution_error() {
+        assert_eq!(
+            resolve_key_translation(KeyTranslation::Translated(TranslateOutcome::NoCharacter)),
+            Err(KeyStrokeCharError::Resolve(ResolveCharError::NoCharacter))
+        );
+    }
+
+    #[test]
+    fn dead_key_is_a_resolution_error() {
+        assert_eq!(
+            resolve_key_translation(KeyTranslation::Translated(TranslateOutcome::DeadKey {
+                units: vec![0x00B4]
+            })),
+            Err(KeyStrokeCharError::Resolve(ResolveCharError::DeadKey))
+        );
+    }
+
+    #[test]
+    fn single_ascii_character_resolves() {
+        assert_eq!(resolve_key_translation(text(&[0x0071])), Ok('q'));
+    }
+
+    #[test]
+    fn space_resolves_as_space() {
+        assert_eq!(resolve_key_translation(text(&[0x0020])), Ok(' '));
+    }
+
+    #[test]
+    fn surrogate_pair_resolves_to_one_character() {
+        assert_eq!(resolve_key_translation(text(&[0xD83D, 0xDE00])), Ok('😀'));
+    }
+
+    #[test]
+    fn multiple_characters_are_rejected() {
+        assert_eq!(
+            resolve_key_translation(text(&[0x0061, 0x0062])),
+            Err(KeyStrokeCharError::Resolve(
+                ResolveCharError::MultipleCharacters
+            ))
+        );
+    }
+
+    #[test]
+    fn invalid_utf16_is_rejected() {
+        for units in [&[0xD800][..], &[0xD83D, 0x0061][..], &[0xDE00, 0xD83D][..]] {
+            assert_eq!(
+                resolve_key_translation(text(units)),
+                Err(KeyStrokeCharError::Resolve(ResolveCharError::InvalidUtf16)),
+                "{units:04X?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_character_is_rejected() {
+        for unit in [0x0000, 0x0008, 0x001B, 0x007F, 0x0085] {
+            assert_eq!(
+                resolve_key_translation(text(&[unit])),
+                Err(KeyStrokeCharError::Resolve(
+                    ResolveCharError::ControlCharacter
+                )),
+                "{unit:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_text_is_rejected() {
+        assert_eq!(
+            resolve_key_translation(text(&[])),
+            Err(KeyStrokeCharError::Resolve(ResolveCharError::EmptyText))
+        );
+    }
+
+    #[test]
+    fn errors_do_not_expose_input_characters() {
+        let error = resolve_key_translation(text(&[0x0071, 0x0077])).unwrap_err();
+        assert_eq!(
+            error,
+            KeyStrokeCharError::Resolve(ResolveCharError::MultipleCharacters)
+        );
+        let debug = format!("{error:?}");
+        let display = error.to_string();
+        assert_eq!(display, "результат содержит несколько символов");
+        assert!(!debug.contains('q') && !debug.contains('w'));
+        assert!(!display.contains('q') && !display.contains('w'));
     }
 }
