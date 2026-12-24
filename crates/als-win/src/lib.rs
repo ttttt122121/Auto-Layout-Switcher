@@ -12,6 +12,7 @@
 
 pub mod focus;
 pub mod hook;
+mod hook_session;
 
 use std::fmt;
 use std::mem::size_of;
