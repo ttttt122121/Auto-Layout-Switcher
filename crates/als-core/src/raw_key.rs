@@ -3,12 +3,12 @@
 //!
 //! Модуль не знает о Windows и ничего не читает из системы: числовые поля
 //! передаёт вызывающий код. Здесь только модель, проверка допустимости и
-//! упаковка в `u64` для будущей очереди на атомарных слотах. Из события нельзя
+//! упаковка в `u64` для очереди на атомарных слотах. Из события нельзя
 //! вывести символ; AltGr не определяется, левые и правые Ctrl/Alt не
 //! различаются и не объединяются (признака стороны в `KBDLLHOOKSTRUCT` нет —
 //! её задают `vkCode` и `extended`). Временных меток, текста, символов и
-//! порядковых номеров в событии нет: номер последовательности принадлежит
-//! очереди.
+//! порядковых номеров в событии нет; текущая очередь использует sticky
+//! overflow без номеров последовательности и счётчика потерь.
 //!
 //! # Поля и флаги `KBDLLHOOKSTRUCT`
 //!
@@ -40,18 +40,22 @@
 //! бит   19      lower-integrity injected
 //! бит   20      alt-down
 //! биты 21..=31  зарезервированы, обязаны быть нулями
-//! биты 32..=63  зарезервированы для очереди (номер последовательности),
-//!               в самом событии обязаны быть нулями
+//! биты 32..=63  зарезервированы, обязаны быть нулями; очередь хранит
+//!               только результат `RawKeyEvent::pack()`, номера
+//!               последовательности в текущей реализации не используются
 //! ```
 //!
 //! [`RawKeyEvent::unpack`] принимает только «чистое» событие: ненулевые
 //! зарезервированные биты, включая старшие 32, — [`RawKeyError::ReservedBits`].
-//! Очередь должна отделять свою часть слота (см. [`PAYLOAD_MASK`]) до
-//! распаковки. Слот из одних нулей не распаковывается (`vkCode = 0`).
+//! Текущая очередь хранит в слоте только результат [`RawKeyEvent::pack`] со
+//! старшими 32 битами, равными нулю; [`PAYLOAD_MASK`] выделяет младшие 32
+//! бита события. Слот из одних нулей не распаковывается (`vkCode = 0`).
 //!
 //! # Приватность
 //!
-//! `Debug` события и ошибок не показывает ни коды клавиш, ни флаги.
+//! `Debug` события, флагов и ошибок не показывает ни коды клавиш, ни флаги:
+//! [`RawKeyFlags`] и [`RawKeyEvent`] выводят только имя с `(..)`, варианты
+//! ошибок не содержат значений.
 
 use std::fmt;
 
@@ -71,7 +75,8 @@ pub const LLKHF_UP: u32 = 0x80;
 const KNOWN_FLAGS: u32 =
     LLKHF_EXTENDED | LLKHF_LOWER_IL_INJECTED | LLKHF_INJECTED | LLKHF_ALTDOWN | LLKHF_UP;
 
-/// Маска битов `u64`, которые занимает само событие (младшие 32 бита).
+/// Маска младших 32 битов `u64`, занятых самим событием; старшие 32 бита
+/// зарезервированы и обязаны быть нулями.
 pub const PAYLOAD_MASK: u64 = 0xFFFF_FFFF;
 
 const BIT_UP: u64 = 1 << 16;
@@ -90,7 +95,9 @@ pub enum KeyTransition {
 }
 
 /// Флаги события, соответствующие `LLKHF_*` (без направления).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// `Debug` скрывает значения флагов.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct RawKeyFlags {
     /// `LLKHF_EXTENDED`.
     pub extended: bool,
@@ -100,6 +107,13 @@ pub struct RawKeyFlags {
     pub lower_il_injected: bool,
     /// `LLKHF_ALTDOWN`.
     pub alt_down: bool,
+}
+
+impl fmt::Debug for RawKeyFlags {
+    /// Значения флагов намеренно скрыты.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RawKeyFlags(..)")
+    }
 }
 
 /// Причина отказа создать или распаковать [`RawKeyEvent`]. Варианты не
@@ -537,6 +551,18 @@ mod tests {
         let copy = event;
         assert_eq!(event.pack(), copy.pack());
         assert_eq!(event, copy);
+    }
+
+    #[test]
+    fn flags_debug_does_not_reveal_values() {
+        let plain = RawKeyFlags::default();
+        let all = flags(true, true, true, true);
+        assert_eq!(format!("{plain:?}"), "RawKeyFlags(..)");
+        assert_eq!(format!("{all:?}"), "RawKeyFlags(..)");
+        let rendered = format!("{plain:?} {all:?}");
+        assert!(!rendered.contains("true"));
+        assert!(!rendered.contains("false"));
+        assert!(!rendered.chars().any(|c| c.is_ascii_digit()));
     }
 
     #[test]

@@ -378,6 +378,32 @@ mod tests {
     }
 
     #[test]
+    fn conservative_false_overflow_from_stale_head_is_terminal() {
+        let (mut tx, mut rx) = channel(2).unwrap();
+        tx.push(event(0)).unwrap();
+        tx.push(event(1)).unwrap();
+        expect_event(&mut rx, 0);
+        let head_after_pop = tx.shared.head.load(Ordering::Acquire);
+        assert_eq!(head_after_pop, 1);
+
+        // Имитация устаревшего чтения head: producer видит 0, хотя consumer уже
+        // освободил слот (в реальном запуске Release мог ещё не стать видимым).
+        tx.shared.head.store(0, Ordering::Release);
+        assert_eq!(tx.push(event(2)), Err(Overflowed));
+        assert!(tx.is_overflowed());
+
+        // Даже когда producer снова видит актуальный head, ложное переполнение
+        // остаётся терминальным и не перезаписывает непрочитанный слот.
+        tx.shared.head.store(head_after_pop, Ordering::Release);
+        assert_eq!(tx.push(event(3)), Err(Overflowed));
+        assert_eq!(tx.shared.tail.load(Ordering::Acquire), 2);
+        assert_eq!(tx.shared.slots[0].load(Ordering::Relaxed), event(0).pack());
+        assert_eq!(tx.shared.slots[1].load(Ordering::Relaxed), event(1).pack());
+        assert_eq!(rx.pop(), Pop::Overflowed);
+        assert!(tx.is_overflowed());
+    }
+
+    #[test]
     fn consumer_detects_overflow_before_emptiness() {
         let (mut tx, mut rx) = channel(1).unwrap();
         tx.push(event(0)).unwrap();
@@ -476,6 +502,34 @@ mod tests {
             expect_event(&mut rx, i);
             assert_eq!(rx.pop(), Pop::Empty);
         }
+    }
+
+    #[test]
+    fn max_capacity_holds_all_events_in_order() {
+        let (mut tx, mut rx) = channel(MAX_CAPACITY).unwrap();
+        for i in 0..MAX_CAPACITY {
+            tx.push(event(i)).unwrap();
+        }
+        assert!(!tx.is_overflowed());
+        for i in 0..MAX_CAPACITY {
+            expect_event(&mut rx, i);
+        }
+        assert_eq!(rx.pop(), Pop::Empty);
+        // После заполнения и опустошения кольца индекс слота снова начинается с нуля.
+        tx.push(event(MAX_CAPACITY)).unwrap();
+        expect_event(&mut rx, MAX_CAPACITY);
+    }
+
+    #[test]
+    fn overflow_does_not_overwrite_unread_slots() {
+        let (mut tx, _rx) = channel(2).unwrap();
+        tx.push(event(0)).unwrap();
+        tx.push(event(1)).unwrap();
+        let tail_before = tx.shared.tail.load(Ordering::Relaxed);
+        assert_eq!(tx.push(event(2)), Err(Overflowed));
+        assert_eq!(tx.shared.tail.load(Ordering::Relaxed), tail_before);
+        assert_eq!(tx.shared.slots[0].load(Ordering::Relaxed), event(0).pack());
+        assert_eq!(tx.shared.slots[1].load(Ordering::Relaxed), event(1).pack());
     }
 
     #[test]
