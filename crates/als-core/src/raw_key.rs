@@ -17,9 +17,14 @@
 //! * `scanCode` — одно значение `0..=0xFF`; `0` допустим (инъекции только по
 //!   `vkCode`). Значение больше `0xFF` — явная ошибка: оно не помещается в
 //!   модель и не обрезается. По описанию `SendInput` с `KEYEVENTF_UNICODE`
-//!   (`vkCode = 0xE7`) в `scanCode` приходит код Unicode, а не аппаратный
-//!   код клавиши (на Windows не проверялось): такое событие модель не
-//!   представляет, и вызывающий код должен счесть его потерей достоверности;
+//!   (`vkCode = 0xE7`, `VK_PACKET`) в `scanCode` приходит код Unicode, а не
+//!   аппаратный код клавиши (на Windows не проверялось). Числовой `vkCode`
+//!   `0xE7` проходит проверку диапазона: при коде Unicode больше `0xFF`
+//!   создание завершается `ScanCodeOutOfRange`, а при значении не больше
+//!   `0xFF` событие по диапазону неотличимо от обычного. Семантику
+//!   `VK_PACKET`, как и `VK_PROCESSKEY` (`0xE5`), модель не представляет:
+//!   будущий вызывающий код обязан считать такие события и любую ошибку
+//!   создания потерей достоверности и не использовать `scanCode` как символ;
 //! * `flags`: `LLKHF_EXTENDED` (`0x01`), `LLKHF_LOWER_IL_INJECTED` (`0x02`),
 //!   `LLKHF_INJECTED` (`0x10`), `LLKHF_ALTDOWN` (`0x20`), `LLKHF_UP` (`0x80`).
 //!   Любой другой бит (включая зарезервированные `0x04`, `0x08`, `0x40` и
@@ -49,7 +54,8 @@
 //! зарезервированные биты, включая старшие 32, — [`RawKeyError::ReservedBits`].
 //! Текущая очередь хранит в слоте только результат [`RawKeyEvent::pack`] со
 //! старшими 32 битами, равными нулю; [`PAYLOAD_MASK`] выделяет младшие 32
-//! бита события. Слот из одних нулей не распаковывается (`vkCode = 0`).
+//! бита представления события. Слот из одних нулей не распаковывается
+//! (`vkCode = 0`).
 //!
 //! # Приватность
 //!
@@ -75,8 +81,8 @@ pub const LLKHF_UP: u32 = 0x80;
 const KNOWN_FLAGS: u32 =
     LLKHF_EXTENDED | LLKHF_LOWER_IL_INJECTED | LLKHF_INJECTED | LLKHF_ALTDOWN | LLKHF_UP;
 
-/// Маска младших 32 битов `u64`, занятых самим событием; старшие 32 бита
-/// зарезервированы и обязаны быть нулями.
+/// Маска младших 32 битов `u64`, в которых размещено событие; биты `21..=31`
+/// внутри маски зарезервированы и обязаны быть нулями.
 pub const PAYLOAD_MASK: u64 = 0xFFFF_FFFF;
 
 const BIT_UP: u64 = 1 << 16;
@@ -188,10 +194,10 @@ impl RawKeyEvent {
     /// `flags`, комбинация `LOWER_IL_INJECTED`/`INJECTED`.
     pub fn from_hook_fields(vk_code: u32, scan_code: u32, flags: u32) -> Result<Self, RawKeyError> {
         let vk_code = u8::try_from(vk_code).map_err(|_| RawKeyError::VkCodeOutOfRange)?;
-        let scan_code = u8::try_from(scan_code).map_err(|_| RawKeyError::ScanCodeOutOfRange)?;
         if vk_code == 0 || vk_code == 0xFF {
             return Err(RawKeyError::VkCodeOutOfRange);
         }
+        let scan_code = u8::try_from(scan_code).map_err(|_| RawKeyError::ScanCodeOutOfRange)?;
         if flags & !KNOWN_FLAGS != 0 {
             return Err(RawKeyError::UnknownFlagBits);
         }
@@ -473,7 +479,13 @@ mod tests {
 
     #[test]
     fn rejects_unknown_and_reserved_flag_bits() {
-        for bit in [0x04u32, 0x08, 0x40, 0x100, 0x8000, 1 << 31] {
+        let known =
+            LLKHF_EXTENDED | LLKHF_LOWER_IL_INJECTED | LLKHF_INJECTED | LLKHF_ALTDOWN | LLKHF_UP;
+        for bit_index in 0..32 {
+            let bit = 1u32 << bit_index;
+            if known & bit != 0 {
+                continue;
+            }
             assert_eq!(
                 RawKeyEvent::from_hook_fields(0x41, 0x1E, bit),
                 Err(RawKeyError::UnknownFlagBits),
@@ -486,6 +498,36 @@ mod tests {
                 "{bit:#X}"
             );
         }
+        assert_eq!(
+            RawKeyEvent::from_hook_fields(0x41, 0x1E, u32::MAX),
+            Err(RawKeyError::UnknownFlagBits)
+        );
+    }
+
+    #[test]
+    fn from_hook_fields_reports_errors_in_documented_order() {
+        // Ошибка vkCode важнее ошибок scanCode и flags (включая граничные 0 и 255).
+        for vk in [0u32, 0xFF, 0x100, u32::MAX] {
+            assert_eq!(
+                RawKeyEvent::from_hook_fields(vk, 0x100, 0x04),
+                Err(RawKeyError::VkCodeOutOfRange),
+                "{vk:#X}"
+            );
+        }
+        // Ошибка scanCode важнее неизвестных битов flags.
+        assert_eq!(
+            RawKeyEvent::from_hook_fields(0x41, 0x100, 0x04),
+            Err(RawKeyError::ScanCodeOutOfRange)
+        );
+        // Неизвестные биты flags важнее недопустимой комбинации lower-IL/injected.
+        assert_eq!(
+            RawKeyEvent::from_hook_fields(0x41, 0x1E, LLKHF_LOWER_IL_INJECTED | 0x04),
+            Err(RawKeyError::UnknownFlagBits)
+        );
+        assert_eq!(
+            RawKeyEvent::from_hook_fields(0x41, 0x1E, LLKHF_LOWER_IL_INJECTED),
+            Err(RawKeyError::LowerIlWithoutInjected)
+        );
     }
 
     #[test]
@@ -502,6 +544,23 @@ mod tests {
                 flags(false, false, true, false)
             ),
             Err(RawKeyError::LowerIlWithoutInjected)
+        );
+    }
+
+    #[test]
+    fn vk_packet_and_processkey_are_representable_but_not_special_cased() {
+        for (vk, scan) in [(0xE7u32, 0x41u32), (0xE5, 0x1E)] {
+            let event = RawKeyEvent::from_hook_fields(vk, scan, LLKHF_INJECTED).unwrap();
+            assert_eq!(
+                (u32::from(event.vk_code()), u32::from(event.scan_code())),
+                (vk, scan)
+            );
+            assert_eq!(RawKeyEvent::unpack(event.pack()), Ok(event));
+        }
+        // Как и для VK_PACKET, большой Unicode-код в scanCode отвергается.
+        assert_eq!(
+            RawKeyEvent::from_hook_fields(0xE7, 0x4E2D, LLKHF_INJECTED),
+            Err(RawKeyError::ScanCodeOutOfRange)
         );
     }
 

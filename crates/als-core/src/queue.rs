@@ -521,6 +521,26 @@ mod tests {
     }
 
     #[test]
+    fn overflow_wins_over_empty_after_queue_was_drained() {
+        let (mut tx, mut rx) = channel(2).unwrap();
+        tx.push(event(0)).unwrap();
+        tx.push(event(1)).unwrap();
+        expect_event(&mut rx, 0);
+        expect_event(&mut rx, 1);
+        assert_eq!(rx.pop(), Pop::Empty);
+
+        // Устаревшее чтение head: producer видит полную очередь, хотя
+        // consumer уже извлёк всё.
+        tx.shared.head.store(0, Ordering::Release);
+        assert_eq!(tx.push(event(2)), Err(Overflowed));
+        tx.shared.head.store(2, Ordering::Release);
+
+        // После переполнения пустая очередь не должна выглядеть обычной.
+        assert_eq!(rx.pop(), Pop::Overflowed);
+        assert_eq!(rx.pop(), Pop::Overflowed);
+    }
+
+    #[test]
     fn overflow_does_not_overwrite_unread_slots() {
         let (mut tx, _rx) = channel(2).unwrap();
         tx.push(event(0)).unwrap();
@@ -610,6 +630,53 @@ mod tests {
                 assert_eq!(rx.pop(), Pop::Empty);
             });
         });
+    }
+
+    /// Один producer и один consumer с обратным давлением по ёмкости
+    /// переданной очереди: потерь и переполнения нет по построению.
+    fn stress_fifo_with_backpressure(mut tx: Producer, mut rx: Consumer, total: usize) {
+        let capacity = tx.capacity();
+        let consumed = AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..total {
+                    while i - consumed.load(Ordering::Acquire) >= capacity {
+                        std::thread::yield_now();
+                    }
+                    tx.push(event(i)).expect("переполнение недостижимо");
+                }
+                assert!(!tx.is_overflowed());
+            });
+            scope.spawn(|| {
+                for i in 0..total {
+                    loop {
+                        match rx.pop() {
+                            Pop::Event(e) => {
+                                assert_eq!(e, event(i), "порядок нарушен на {i}");
+                                break;
+                            }
+                            Pop::Empty => std::thread::yield_now(),
+                            other => panic!("неожиданное состояние: {other:?}"),
+                        }
+                    }
+                    consumed.store(i + 1, Ordering::Release);
+                }
+                assert_eq!(rx.pop(), Pop::Empty);
+            });
+        });
+    }
+
+    #[test]
+    fn stress_capacity_one_without_overflow() {
+        let (tx, rx) = channel(1).unwrap();
+        stress_fifo_with_backpressure(tx, rx, 10_000);
+    }
+
+    #[test]
+    fn stress_counter_wraparound_without_overflow() {
+        let (tx, rx) = channel_at(8, usize::MAX - 5).unwrap();
+        stress_fifo_with_backpressure(tx, rx, 10_000);
     }
 
     /// Producer публикует без ограничения до отказа, consumer читает

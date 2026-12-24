@@ -40,7 +40,9 @@
 //! 5. CapsLock: переключатель меняется только на первом key-down; повторные
 //!    key-down при удерживаемой клавише его не меняют; key-up снимает только
 //!    признак удержания. Key-up без удержания — `Uncertain`.
-//! 6. Остальные клавиши состояние не меняют.
+//! 6. Остальные клавиши состояние не меняют; `VK_PACKET` и `VK_PROCESSKEY`
+//!    tracker не распознаёт как потерю достоверности — это обязанность
+//!    будущего вызывающего кода (адаптера hook).
 //!
 //! Поле `alt_down` события и `LLKHF_ALTDOWN` не используются для сверки:
 //! точная семантика бита на собственных событиях Alt на Windows не проверена.
@@ -467,6 +469,49 @@ mod tests {
     }
 
     #[test]
+    fn capslock_after_invalidate_and_new_snapshot() {
+        let mut tracker = known_tracker();
+        tracker.apply(&down(VK_CAPITAL, false));
+        assert!(mods(&tracker).caps_lock);
+        tracker.invalidate();
+        assert_eq!(tracker.state(), ModifierState::Uncertain);
+
+        // В Uncertain отпускание игнорируется; старый caps_key_held не течёт.
+        assert_eq!(
+            tracker.apply(&up(VK_CAPITAL, false)),
+            ModifierState::Uncertain
+        );
+        tracker.set_trusted_snapshot(TrustedSnapshot {
+            modifiers: Modifiers {
+                caps_lock: true,
+                ..Modifiers::default()
+            },
+            caps_key_held: false,
+        });
+        assert!(mods(&tracker).caps_lock);
+        tracker.apply(&down(VK_CAPITAL, false));
+        assert!(!mods(&tracker).caps_lock);
+        assert!(tracker.is_known());
+
+        // Новый снимок с удерживаемым CapsLock: повторный Down не переключает.
+        tracker.invalidate();
+        assert_eq!(tracker.state(), ModifierState::Uncertain);
+        tracker.set_trusted_snapshot(TrustedSnapshot {
+            modifiers: Modifiers {
+                caps_lock: true,
+                ..Modifiers::default()
+            },
+            caps_key_held: true,
+        });
+        tracker.apply(&down(VK_CAPITAL, false));
+        assert!(mods(&tracker).caps_lock);
+        tracker.apply(&up(VK_CAPITAL, false));
+        assert!(tracker.is_known());
+        tracker.apply(&down(VK_CAPITAL, false));
+        assert!(!mods(&tracker).caps_lock);
+    }
+
+    #[test]
     fn injected_events_make_state_uncertain() {
         let injected =
             RawKeyEvent::from_hook_fields(VK_LSHIFT as u32, 0x2A, LLKHF_INJECTED).unwrap();
@@ -501,6 +546,90 @@ mod tests {
             t.invalidate();
             t
         });
+    }
+
+    #[test]
+    fn injected_modifier_down_and_up_invalidate_without_changing_state() {
+        for (vk, _, _) in SIDES {
+            for injected_flags in [LLKHF_INJECTED, LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED] {
+                for is_up in [false, true] {
+                    let mut tracker = ModifierTracker::new();
+                    tracker.set_trusted_snapshot(TrustedSnapshot {
+                        modifiers: Modifiers {
+                            left_shift: true,
+                            right_ctrl: true,
+                            caps_lock: true,
+                            ..Modifiers::default()
+                        },
+                        caps_key_held: true,
+                    });
+                    let mut flags = injected_flags;
+                    if is_up {
+                        flags |= LLKHF_UP;
+                    }
+                    let event = RawKeyEvent::from_hook_fields(vk as u32, 0x1E, flags).unwrap();
+                    assert_eq!(
+                        tracker.apply(&event),
+                        ModifierState::Uncertain,
+                        "{vk:#X} {flags:#X}"
+                    );
+                    assert_eq!(tracker.modifiers(), None);
+                    // Прежние значения и caps_key_held стёрты полностью.
+                    assert_eq!(tracker, {
+                        let mut fresh = ModifierTracker::new();
+                        fresh.invalidate();
+                        fresh
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn known_uncertain_transitions_require_explicit_snapshot() {
+        let mut tracker = known_tracker();
+        tracker.apply(&down(VK_LSHIFT, false));
+        tracker.apply(&down(VK_CAPITAL, false));
+        let before_invalidation = mods(&tracker);
+        assert_eq!(
+            tracker.apply(&down(VK_SHIFT, false)),
+            ModifierState::Uncertain
+        );
+        assert_eq!(tracker.modifiers(), None);
+
+        for event in [
+            up(VK_LSHIFT, false),
+            up(VK_CAPITAL, false),
+            down(VK_RSHIFT, false),
+            RawKeyEvent::from_hook_fields(0x41, 0x1E, LLKHF_INJECTED).unwrap(),
+        ] {
+            assert_eq!(tracker.apply(&event), ModifierState::Uncertain);
+            assert_eq!(tracker.state(), ModifierState::Uncertain);
+        }
+
+        let replacement = Modifiers {
+            right_alt: true,
+            caps_lock: true,
+            ..Modifiers::default()
+        };
+        tracker.set_trusted_snapshot(TrustedSnapshot {
+            modifiers: replacement,
+            caps_key_held: true,
+        });
+        assert_eq!(tracker.state(), ModifierState::Known(replacement));
+        assert_ne!(replacement, before_invalidation);
+
+        tracker.invalidate();
+        tracker.invalidate();
+        assert_eq!(tracker.state(), ModifierState::Uncertain);
+        assert_eq!(tracker.modifiers(), None);
+        tracker.set_trusted_snapshot(TrustedSnapshot {
+            modifiers: Modifiers::default(),
+            caps_key_held: false,
+        });
+        assert_eq!(mods(&tracker), Modifiers::default());
+        tracker.apply(&down(VK_CAPITAL, false));
+        assert!(mods(&tracker).caps_lock);
     }
 
     #[test]
@@ -619,6 +748,32 @@ mod tests {
     }
 
     #[test]
+    fn repeated_key_up_after_release_is_uncertain() {
+        for (vk, extended, _) in SIDES {
+            let mut tracker = known_tracker();
+            tracker.apply(&down(vk, extended));
+            tracker.apply(&up(vk, extended));
+            assert!(tracker.is_known());
+            assert_eq!(mods(&tracker), Modifiers::default());
+            assert_eq!(
+                tracker.apply(&up(vk, extended)),
+                ModifierState::Uncertain,
+                "{vk:#X}"
+            );
+            assert_eq!(tracker.modifiers(), None);
+        }
+        let mut tracker = known_tracker();
+        tracker.apply(&down(VK_CAPITAL, false));
+        tracker.apply(&up(VK_CAPITAL, false));
+        assert!(mods(&tracker).caps_lock);
+        assert_eq!(
+            tracker.apply(&up(VK_CAPITAL, false)),
+            ModifierState::Uncertain
+        );
+        assert_eq!(tracker.modifiers(), None);
+    }
+
+    #[test]
     fn non_modifier_events_do_not_change_state() {
         let mut tracker = known_tracker();
         tracker.apply(&down(VK_LSHIFT, false));
@@ -627,6 +782,24 @@ mod tests {
             for flags in [0, LLKHF_UP, LLKHF_EXTENDED] {
                 let event = RawKeyEvent::from_hook_fields(vk, 0x1E, flags).unwrap();
                 assert_eq!(tracker.apply(&event), before, "{vk:#X}");
+            }
+        }
+    }
+
+    #[test]
+    fn vk_packet_and_processkey_do_not_change_state_or_restore_known() {
+        for vk in [0xE7u32, 0xE5] {
+            for flags in [0, LLKHF_UP, LLKHF_EXTENDED, LLKHF_EXTENDED | LLKHF_UP] {
+                let event = RawKeyEvent::from_hook_fields(vk, 0x1E, flags).unwrap();
+                let mut tracker = known_tracker();
+                tracker.apply(&down(VK_LCONTROL, false));
+                let before = tracker.state();
+                assert_eq!(tracker.apply(&event), before, "{vk:#X} {flags:#X}");
+                assert!(tracker.is_known());
+
+                let mut uncertain = ModifierTracker::new();
+                assert_eq!(uncertain.apply(&event), ModifierState::Uncertain);
+                assert_eq!(uncertain.modifiers(), None);
             }
         }
     }
