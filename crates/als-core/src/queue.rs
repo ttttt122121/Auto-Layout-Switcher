@@ -63,6 +63,17 @@
 //! равно остаётся терминальным (ложное срабатывание допустимо: оно только
 //! консервативно).
 //!
+//! # Потеря синхронизации без переполнения
+//!
+//! [`Producer::mark_lost`] переводит очередь в то же sticky-терминальное
+//! состояние, что и переполнение, когда producer потерял синхронизацию иначе
+//! (например, получил событие, которое нельзя декодировать). Операция
+//! идемпотентна, не выделяет память, не блокирует и ничего не пишет в слоты:
+//! формат слота и раскладка очереди не меняются. После неё `push` всегда
+//! возвращает [`Overflowed`], а consumer получает [`Pop::Overflowed`] и не
+//! дочитывает ещё не извлечённые события. Состояния «потеря» и «переполнение»
+//! не различаются: оба означают, что поток событий недостоверен.
+//!
 //! # Приватность
 //!
 //! `Debug` обеих сторон показывает только ёмкость и признак переполнения.
@@ -187,8 +198,8 @@ impl Producer {
     /// Публикует событие. Не блокирует и не выделяет память.
     ///
     /// При заполненной очереди объявляет sticky overflow и возвращает
-    /// [`Overflowed`]; после этого любые вызовы возвращают [`Overflowed`], а
-    /// очередь не изменяется.
+    /// [`Overflowed`]; после этого (как и после [`Producer::mark_lost`]) любые
+    /// вызовы возвращают [`Overflowed`], а очередь не изменяется.
     pub fn push(&mut self, event: RawKeyEvent) -> Result<(), Overflowed> {
         if self.overflowed {
             return Err(Overflowed);
@@ -208,12 +219,41 @@ impl Producer {
         Ok(())
     }
 
+    /// Объявляет потерю синхронизации: переводит очередь в то же sticky
+    /// терминальное состояние, что и переполнение.
+    ///
+    /// Используется, когда producer получил событие, которое нельзя
+    /// представить (недекодируемое), и поток событий больше нельзя считать
+    /// достоверным. Семантика:
+    ///
+    /// * идемпотентна: повторный вызов, а также вызов после переполнения
+    ///   ничего не меняет;
+    /// * после вызова [`Producer::push`] всегда возвращает [`Overflowed`] и не
+    ///   публикует событий, даже если consumer освободил место;
+    /// * consumer получает [`Pop::Overflowed`] и не извлекает ещё не
+    ///   прочитанные опубликованные события; уже извлечённые до обнаружения
+    ///   флага обрабатываются как обычно;
+    /// * работает на пустой, частично и полностью заполненной очереди;
+    /// * не выделяет память, не блокирует, не пишет в слоты (формат
+    ///   [`RawKeyEvent::pack`] и раскладка очереди не затрагиваются).
+    ///
+    /// Флаг не сбрасывается: новая сессия — новая пара из [`channel`].
+    pub fn mark_lost(&mut self) {
+        if self.overflowed {
+            return;
+        }
+        // Release: всё опубликованное раньше видно consumer-у, увидевшему флаг.
+        self.overflowed = true;
+        self.shared.overflowed.store(true, Ordering::Release);
+    }
+
     /// Ёмкость очереди.
     pub fn capacity(&self) -> usize {
         self.shared.mask + 1
     }
 
-    /// `true`, если этот producer уже объявил переполнение.
+    /// `true`, если этот producer уже перешёл в терминальное состояние:
+    /// объявил переполнение или потерю синхронизации ([`Producer::mark_lost`]).
     pub fn is_overflowed(&self) -> bool {
         self.overflowed
     }
@@ -742,6 +782,176 @@ mod tests {
             let published = published.load(Ordering::Relaxed);
             assert!(published <= EARLY + CAPACITY, "раунд {round}");
             assert!(received <= published, "раунд {round}");
+        }
+    }
+
+    // ---- Producer::mark_lost ----
+
+    #[test]
+    fn mark_lost_on_empty_queue_is_terminal_for_consumer() {
+        let (mut tx, mut rx) = channel(4).unwrap();
+        assert!(!tx.is_overflowed());
+        tx.mark_lost();
+        assert!(tx.is_overflowed());
+        // Не «Empty», а терминальное состояние — и так всегда.
+        for _ in 0..5 {
+            assert_eq!(rx.pop(), Pop::Overflowed);
+        }
+        assert!(rx.is_overflowed());
+    }
+
+    #[test]
+    fn mark_lost_on_partially_filled_queue_stops_consumer_without_draining() {
+        let (mut tx, mut rx) = channel(8).unwrap();
+        for i in 0..3 {
+            tx.push(event(i)).unwrap();
+        }
+        // Одно событие consumer уже извлёк до потери.
+        expect_event(&mut rx, 0);
+        tx.mark_lost();
+        // Опубликованные, но не извлечённые события не выдаются.
+        assert_eq!(rx.pop(), Pop::Overflowed);
+        assert_eq!(rx.pop(), Pop::Overflowed);
+    }
+
+    #[test]
+    fn mark_lost_on_full_queue_does_not_touch_slots() {
+        let (mut tx, mut rx) = channel(4).unwrap();
+        for i in 0..4 {
+            tx.push(event(i)).unwrap();
+        }
+        tx.mark_lost();
+        assert!(tx.is_overflowed());
+        assert_eq!(tx.push(event(99)), Err(Overflowed));
+        assert_eq!(rx.pop(), Pop::Overflowed);
+        // Слоты не перезаписаны: содержимое по-прежнему результат pack().
+        for i in 0..4 {
+            assert_eq!(
+                tx.shared.slots[i].load(Ordering::Relaxed),
+                event(i).pack(),
+                "слот {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn mark_lost_is_idempotent() {
+        let (mut tx, mut rx) = channel(4).unwrap();
+        tx.push(event(0)).unwrap();
+        for _ in 0..10 {
+            tx.mark_lost();
+            assert!(tx.is_overflowed());
+        }
+        assert_eq!(rx.pop(), Pop::Overflowed);
+        assert_eq!(rx.pop(), Pop::Overflowed);
+    }
+
+    #[test]
+    fn mark_lost_after_overflow_changes_nothing() {
+        let (mut tx, mut rx) = channel(2).unwrap();
+        tx.push(event(0)).unwrap();
+        tx.push(event(1)).unwrap();
+        assert_eq!(tx.push(event(2)), Err(Overflowed));
+        tx.mark_lost();
+        assert_eq!(tx.push(event(3)), Err(Overflowed));
+        assert_eq!(rx.pop(), Pop::Overflowed);
+    }
+
+    #[test]
+    fn push_after_mark_lost_never_publishes() {
+        let (mut tx, mut rx) = channel(8).unwrap();
+        tx.mark_lost();
+        for i in 0..20 {
+            assert_eq!(tx.push(event(i)), Err(Overflowed), "push {i}");
+        }
+        assert_eq!(rx.pop(), Pop::Overflowed);
+        // Ни одно из событий не появилось в слотах и счётчик tail не сдвинулся.
+        assert_eq!(tx.shared.tail.load(Ordering::Relaxed), 0);
+        assert!(tx
+            .shared
+            .slots
+            .iter()
+            .all(|slot| slot.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn mark_lost_stays_terminal_after_consumer_frees_space() {
+        let (mut tx, mut rx) = channel(2).unwrap();
+        tx.push(event(0)).unwrap();
+        expect_event(&mut rx, 0);
+        tx.mark_lost();
+        // Место в очереди есть, но терминальность не снимается.
+        assert_eq!(tx.push(event(1)), Err(Overflowed));
+        assert_eq!(rx.pop(), Pop::Overflowed);
+    }
+
+    #[test]
+    fn mark_lost_works_with_capacity_one_and_max_capacity() {
+        for capacity in [1, MAX_CAPACITY] {
+            let (mut tx, mut rx) = channel(capacity).unwrap();
+            tx.mark_lost();
+            assert_eq!(tx.push(event(0)), Err(Overflowed));
+            assert_eq!(rx.pop(), Pop::Overflowed);
+        }
+    }
+
+    #[test]
+    fn mark_lost_after_counters_wrapped() {
+        let (mut tx, mut rx) = channel_at(4, usize::MAX - 1).unwrap();
+        for i in 0..3 {
+            tx.push(event(i)).unwrap();
+            expect_event(&mut rx, i);
+        }
+        tx.mark_lost();
+        assert_eq!(tx.push(event(3)), Err(Overflowed));
+        assert_eq!(rx.pop(), Pop::Overflowed);
+    }
+
+    #[test]
+    fn debug_shows_lost_state_without_event_data() {
+        let (mut tx, rx) = channel(4).unwrap();
+        tx.push(event(7)).unwrap();
+        tx.mark_lost();
+        let text = format!("{tx:?} {rx:?}");
+        assert!(text.contains("overflowed: true"));
+        assert!(!text.contains("vk"));
+    }
+
+    #[test]
+    fn stress_mark_lost_is_terminal_with_concurrent_consumer() {
+        const ROUNDS: usize = 200;
+        const PUBLISHED: usize = 40;
+        for round in 0..ROUNDS {
+            let (mut tx, mut rx) = channel(64).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    for i in 0..PUBLISHED {
+                        tx.push(event(i)).unwrap();
+                    }
+                    tx.mark_lost();
+                    assert_eq!(tx.push(event(PUBLISHED)), Err(Overflowed));
+                });
+                let consumer = scope.spawn(move || {
+                    let mut next = 0;
+                    loop {
+                        match rx.pop() {
+                            Pop::Event(e) => {
+                                // Полученное — строгий префикс опубликованного.
+                                assert_eq!(e, event(next), "раунд {round}");
+                                next += 1;
+                            }
+                            Pop::Empty => std::thread::yield_now(),
+                            Pop::Overflowed => break,
+                            Pop::Corrupted => panic!("порча слота"),
+                        }
+                    }
+                    for _ in 0..10 {
+                        assert_eq!(rx.pop(), Pop::Overflowed);
+                    }
+                    next
+                });
+                assert!(consumer.join().unwrap() <= PUBLISHED, "раунд {round}");
+            });
         }
     }
 }
