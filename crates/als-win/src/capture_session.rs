@@ -1,0 +1,1179 @@
+//! Capture-session инфраструктура Windows для `WH_KEYBOARD_LL` (D2.5.2B2).
+//!
+//! Модуль создаёт отдельный installing hook thread, ограниченную SPSC-очередь
+//! и владеет её концами по разные стороны:
+//! * [`Producer`](als_core::queue::Producer) находится внутри
+//!   [`CaptureCore`](als_core::capture::CaptureCore) в TLS hook-потока и
+//!   доступен только callback на этом потоке;
+//! * [`Consumer`] находится в возвращаемой [`CaptureSession`] и передаётся
+//!   вызывающему коду, но никогда не доступен callback.
+//!
+//! В B2 callback не читает `lParam`, не декодирует поля события и ничего не
+//! публикует в очередь: он лишь проверяет TLS-контекст и безусловно передаёт
+//! событие дальше через `CallNextHookEx`. Декодирование и публикация относятся
+//! к следующему блоку.
+//!
+//! Все вызовы `SetWindowsHookExW` и `UnhookWindowsHookEx` выполняются только на
+//! hook-потоке. Пока снятие hook не подтверждено, TLS-контекст и очередь не
+//! освобождаются. Ошибка снятия переводит общий шлюз в `Poisoned`, сохраняет
+//! ресурсы и повторяет попытки снятия на том же потоке. Явный [`CaptureSession::stop`]
+//! синхронно ждёт подтверждённого окончания, а [`Drop`](CaptureSession::drop)
+//! передаёт ожидание и [`Consumer`] фоновому reaper-потоку и не блокирует
+//! вызывающий поток. Сессия использует общий [`HOOK_SESSION_GATE`] с
+//! диагностическим hook.
+
+use std::cell::RefCell;
+use std::io;
+use std::mem::ManuallyDrop;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use als_core::capture::{CaptureCore, CaptureStats};
+use als_core::queue::{Consumer, QueueError};
+
+use windows::Win32::Foundation::{
+    SetLastError, ERROR_SUCCESS, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, HHOOK, MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WM_QUIT,
+};
+
+use super::{last_os_error, WinError};
+use crate::hook_session::{HookSession, HookSessionError, HOOK_SESSION_GATE};
+
+/// `nCode == HC_ACTION` означает, что callback получил событие.
+const HC_ACTION: i32 = 0;
+
+/// Интервал между повторными попытками снять hook после ошибки.
+const UNHOOK_RETRY_INTERVAL_MS: u64 = 100;
+
+/// Максимум сообщений, обрабатываемых за один неблокирующий опрос.
+const MAX_MESSAGES_PER_POLL: usize = 64;
+
+/// Максимальная пауза ожидания сообщения при проверке флага остановки.
+const STOP_WAIT_MS: u32 = 10;
+
+/// Результат нормального завершения сессии.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureReport {
+    stats: CaptureStats,
+    terminal: bool,
+}
+
+impl CaptureReport {
+    /// Агрегированные счётчики, снятые после подтверждённого снятия hook.
+    pub fn stats(&self) -> &CaptureStats {
+        &self.stats
+    }
+
+    /// Итоговое терминальное состояние очереди (переполнение или потеря).
+    pub fn is_terminal(&self) -> bool {
+        self.terminal
+    }
+}
+
+/// Запущенная capture-сессия. Владеет [`Consumer`] очереди и hook-потоком.
+///
+/// Сессия не клонируется. `stop` синхронно завершает message loop, снимает hook
+/// на installing thread и дожидается завершения потока. `Drop` запускает то же
+/// завершение, но передаёт ожидание потока и [`Consumer`] reaper-потоку и
+/// возвращает управление, не блокируясь на join.
+pub struct CaptureSession {
+    inner: Option<CaptureSessionInner>,
+}
+
+impl CaptureSession {
+    /// Доступ к consumer-у очереди для будущего worker-а и проверок.
+    ///
+    /// Callback hook никогда не получает этот объект: он работает только с
+    /// producer-ом в TLS своего потока.
+    pub fn consumer_mut(&mut self) -> &mut Consumer {
+        match self.inner.as_mut() {
+            Some(inner) => &mut inner.consumer,
+            None => unreachable!("capture-сессия уже остановлена"),
+        }
+    }
+
+    /// Останавливает message loop, снимает hook и дожидается завершения потока.
+    ///
+    /// Возвращает агрегированный отчёт и итоговое терминальное состояние
+    /// очереди. Ошибка снятия hook переводит шлюз в `Poisoned`, сохраняет
+    /// ресурсы до подтверждённого снятия и возвращается как ошибка.
+    pub fn stop(mut self) -> Result<CaptureReport, WinError> {
+        match self.inner.take() {
+            Some(inner) => inner.finish(),
+            None => Err(WinError {
+                message: "capture-сессия уже остановлена".to_string(),
+            }),
+        }
+    }
+}
+
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            inner.finish_in_background();
+        }
+    }
+}
+
+struct CaptureSessionInner {
+    consumer: Consumer,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<HookThreadResult>>,
+}
+
+impl CaptureSessionInner {
+    fn finish(mut self) -> Result<CaptureReport, WinError> {
+        self.stop.store(true, Ordering::Release);
+        let result = match self.join.take() {
+            Some(join) => match join.join() {
+                Ok(result) => result,
+                Err(_) => Err(WinError {
+                    message: "поток capture hook завершился паникой".to_string(),
+                }),
+            },
+            None => Err(WinError {
+                message: "поток capture hook уже завершён".to_string(),
+            }),
+        };
+        // Consumer освобождается после завершения потока и подтверждённого
+        // снятия hook; callback никогда не имел к нему доступа.
+        drop(self.consumer);
+        result
+    }
+
+    fn finish_in_background(mut self) {
+        self.stop.store(true, Ordering::Release);
+        match self.join.take() {
+            Some(join) => {
+                // При ошибке создания reaper JoinHandle и Consumer остаются
+                // удержанными (ManuallyDrop) до завершения процесса.
+                let _ = spawn_reaper(join, self.consumer);
+            }
+            None => {
+                // Без JoinHandle нельзя подтвердить отсутствие активного потока.
+                std::mem::forget(self.consumer);
+            }
+        }
+    }
+}
+
+type HookThreadResult = Result<CaptureReport, WinError>;
+
+fn spawn_reaper(
+    join: JoinHandle<HookThreadResult>,
+    consumer: Consumer,
+) -> io::Result<JoinHandle<()>> {
+    spawn_reaper_with(join, consumer, spawn_reaper_thread)
+}
+
+fn spawn_reaper_thread(task: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("als-capture-reaper".to_string())
+        .spawn(task)
+}
+
+fn spawn_reaper_with<C, S>(
+    join: JoinHandle<HookThreadResult>,
+    resource: C,
+    spawn: S,
+) -> io::Result<JoinHandle<()>>
+where
+    C: Send + 'static,
+    S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+{
+    // ManuallyDrop не даёт уничтожить захваченные ресурсы вместе с замыканием,
+    // если создание reaper-потока не удалось. При успехе reaper извлекает их и
+    // освобождает resource только после завершения hook-потока.
+    let join = ManuallyDrop::new(join);
+    let resource = ManuallyDrop::new(resource);
+    let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+        let join = ManuallyDrop::into_inner(join);
+        let resource = ManuallyDrop::into_inner(resource);
+        wait_for_hook_thread_and_release(join, resource);
+    });
+    spawn(task)
+}
+
+fn wait_for_hook_thread_and_release<C>(join: JoinHandle<HookThreadResult>, resource: C) {
+    let _ = join.join();
+    drop(resource);
+}
+
+enum ReadyMessage {
+    Started(Consumer),
+    Failed(String),
+}
+
+/// Контекст callback-а, доступный только в TLS installing hook thread.
+struct HookContext {
+    core: CaptureCore,
+}
+
+thread_local! {
+    static CAPTURE_CONTEXT: RefCell<Option<HookContext>> = const { RefCell::new(None) };
+}
+
+fn install_hook_context(context: HookContext) -> bool {
+    CAPTURE_CONTEXT.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut slot) if slot.is_none() => {
+            *slot = Some(context);
+            true
+        }
+        _ => {
+            drop(context);
+            false
+        }
+    })
+}
+
+fn take_hook_context() -> Option<HookContext> {
+    CAPTURE_CONTEXT.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        slot.take()
+    })
+}
+
+/// Запускает capture-сессию с ограниченной очередью ёмкости `capacity`.
+///
+/// Сессия возвращается только после успешной установки hook на отдельном
+/// потоке. При ошибке создания потока, очереди или установки hook ресурсы
+/// освобождаются, а шлюз возвращается в `Idle` только если hook точно не был
+/// установлен. При конфликте с уже активной hook-сессией возвращается ошибка.
+pub fn start_capture(capacity: usize) -> Result<CaptureSession, WinError> {
+    start_capture_with(capacity, spawn_capture_thread)
+}
+
+fn start_capture_with<F>(capacity: usize, spawn: F) -> Result<CaptureSession, WinError>
+where
+    F: FnOnce(
+        usize,
+        Arc<AtomicBool>,
+        Sender<ReadyMessage>,
+    ) -> io::Result<JoinHandle<HookThreadResult>>,
+{
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let join = spawn(capacity, Arc::clone(&stop), ready_tx).map_err(|error| WinError {
+        message: format!("создание потока capture hook: {error}"),
+    })?;
+
+    match ready_rx.recv() {
+        Ok(ReadyMessage::Started(consumer)) => Ok(CaptureSession {
+            inner: Some(CaptureSessionInner {
+                consumer,
+                stop,
+                join: Some(join),
+            }),
+        }),
+        Ok(ReadyMessage::Failed(message)) => {
+            let _ = join.join();
+            Err(WinError { message })
+        }
+        Err(_) => match join.join() {
+            Ok(Ok(_)) => Err(WinError {
+                message: "поток capture hook завершился до установки hook".to_string(),
+            }),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(WinError {
+                message: "поток capture hook паниковал до установки hook".to_string(),
+            }),
+        },
+    }
+}
+
+fn spawn_capture_thread(
+    capacity: usize,
+    stop: Arc<AtomicBool>,
+    ready_tx: Sender<ReadyMessage>,
+) -> io::Result<JoinHandle<HookThreadResult>> {
+    thread::Builder::new()
+        .name("als-capture-hook".to_string())
+        .spawn(move || capture_hook_thread(capacity, stop, ready_tx))
+}
+
+fn capture_hook_thread(
+    capacity: usize,
+    stop: Arc<AtomicBool>,
+    ready_tx: Sender<ReadyMessage>,
+) -> HookThreadResult {
+    capture_hook_thread_with(capacity, stop, ready_tx, HookGuard::install)
+}
+
+fn capture_hook_thread_with<I>(
+    capacity: usize,
+    stop: Arc<AtomicBool>,
+    ready_tx: Sender<ReadyMessage>,
+    install: I,
+) -> HookThreadResult
+where
+    I: FnOnce(HookSession<'static>) -> Result<HookGuard<'static>, WinError>,
+{
+    let session = match HOOK_SESSION_GATE.try_acquire() {
+        Ok(session) => session,
+        Err(error) => return fail_before_ready(ready_tx, session_error(error)),
+    };
+
+    // Очередь и Producer создаются на hook-потоке.
+    let (core, consumer) = match CaptureCore::with_capacity(capacity) {
+        Ok(pair) => pair,
+        Err(error) => {
+            session.cancel_before_hook_installed();
+            return fail_before_ready(ready_tx, queue_error(error));
+        }
+    };
+
+    if let Err(error) = ensure_message_queue() {
+        drop(core);
+        drop(consumer);
+        session.cancel_before_hook_installed();
+        return fail_before_ready(ready_tx, error);
+    }
+
+    if !install_hook_context(HookContext { core }) {
+        drop(consumer);
+        session.cancel_before_hook_installed();
+        return fail_before_ready(
+            ready_tx,
+            WinError {
+                message: "TLS-контекст capture hook уже занят".to_string(),
+            },
+        );
+    }
+
+    let mut hook = match install(session) {
+        Ok(hook) => hook,
+        Err(error) => {
+            drop(take_hook_context());
+            drop(consumer);
+            return fail_before_ready(ready_tx, error);
+        }
+    };
+
+    // Вся деятельность после установки hook (включая штатное завершение и
+    // повторные попытки снять hook) находится под panic-защитой, чтобы
+    // контекст не был освобождён при потенциально активном hook.
+    let mut unsent_consumer = None;
+    let run = catch_unwind(AssertUnwindSafe(|| -> HookThreadResult {
+        match ready_tx.send(ReadyMessage::Started(consumer)) {
+            Ok(()) => match run_message_loop(&stop) {
+                Ok(()) => finish_hook_lifecycle(&mut hook, None, false),
+                Err(error) => finish_hook_lifecycle(&mut hook, Some(error), false),
+            },
+            Err(error) => {
+                // Если получатель исчез, Consumer удерживается до подтверждённого
+                // снятия hook вместе с контекстом и очередью.
+                match error.0 {
+                    ReadyMessage::Started(consumer) => unsent_consumer = Some(consumer),
+                    ReadyMessage::Failed(_) => {}
+                }
+                finish_hook_lifecycle(
+                    &mut hook,
+                    Some(WinError {
+                        message: "получатель capture-сессии недоступен до сигнала готовности"
+                            .to_string(),
+                    }),
+                    true,
+                )
+            }
+        }
+    }));
+
+    match run {
+        Ok(result) => {
+            drop(unsent_consumer);
+            result
+        }
+        Err(payload) => {
+            cleanup_after_panic(&mut hook);
+            drop(unsent_consumer);
+            resume_unwind(payload)
+        }
+    }
+}
+
+fn fail_before_ready(ready_tx: Sender<ReadyMessage>, error: WinError) -> HookThreadResult {
+    let message = error.to_string();
+    let _ = ready_tx.send(ReadyMessage::Failed(message));
+    Err(error)
+}
+
+fn session_error(error: HookSessionError) -> WinError {
+    let message = match error {
+        HookSessionError::AlreadyRunning => "hook-сессия уже выполняется в этом процессе",
+        HookSessionError::Poisoned => {
+            "снятие предыдущего hook завершилось ошибкой; новые hook-сессии запрещены до завершения процесса"
+        }
+    };
+    WinError {
+        message: message.to_string(),
+    }
+}
+
+fn queue_error(error: QueueError) -> WinError {
+    WinError {
+        message: format!("очередь capture: {error}"),
+    }
+}
+
+fn api_error(what: &str, error: windows::core::Error) -> WinError {
+    WinError {
+        message: format!("{what}: {error}"),
+    }
+}
+
+/// Создаёт очередь сообщений потока до установки hook и сигнала готовности.
+fn ensure_message_queue() -> Result<(), WinError> {
+    let mut msg = MSG::default();
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let has_message = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+    if has_message.0 != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(0) {
+        return Ok(());
+    }
+    Err(WinError {
+        message: format!("PeekMessageW (создание очереди сообщений): {error}"),
+    })
+}
+
+/// Основной message loop hook-потока.
+///
+/// Флаг остановки проверяется до и после неблокирующего опроса, а ожидание
+/// ограничено `STOP_WAIT_MS`, поэтому поток не может ждать остановки вечно.
+/// `WM_QUIT` извлекается из очереди и завершает цикл без `DispatchMessageW`.
+fn run_message_loop(stop: &AtomicBool) -> Result<(), WinError> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if pump_available_messages()? {
+            return Ok(());
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let wait = unsafe { MsgWaitForMultipleObjects(None, false, STOP_WAIT_MS, QS_ALLINPUT) };
+        if wait.0 == WAIT_OBJECT_0.0 || wait.0 == WAIT_TIMEOUT.0 {
+            continue;
+        }
+        return Err(last_os_error("MsgWaitForMultipleObjects"));
+    }
+}
+
+/// Неблокирующе обрабатывает доступные сообщения потока.
+///
+/// Возвращает `true`, если из очереди был извлечён `WM_QUIT`; само сообщение
+/// не диспетчеризуется. Ошибка `PeekMessageW` при `FALSE` определяется по
+/// ненулевому коду последней ошибки.
+fn pump_available_messages() -> Result<bool, WinError> {
+    let mut msg = MSG::default();
+    for _ in 0..MAX_MESSAGES_PER_POLL {
+        unsafe { SetLastError(ERROR_SUCCESS) };
+        let has_message = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
+        if has_message.0 == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(0) {
+                return Err(WinError {
+                    message: format!("PeekMessageW: {error}"),
+                });
+            }
+            return Ok(false);
+        }
+        if msg.message == WM_QUIT {
+            return Ok(true);
+        }
+        unsafe { DispatchMessageW(&msg) };
+    }
+    Ok(false)
+}
+
+/// Снимает hook и только после подтверждения освобождает контекст.
+///
+/// Паника в попытке снятия или в паузе перехватывается и не разматывает поток,
+/// пока hook не снят подтверждённо. Возвращает результат `release_context` и
+/// первую ошибку/панику снятия (если она была). Функция не возвращается, пока
+/// снятие hook не подтверждено, поэтому ресурсы не могут быть освобождены при
+/// потенциально активном hook.
+fn complete_stop_with<C, U, W, R>(
+    mut try_unhook: U,
+    mut wait_before_retry: W,
+    mut release_context: R,
+) -> (Option<C>, Option<WinError>)
+where
+    U: FnMut() -> Result<(), WinError>,
+    W: FnMut(),
+    R: FnMut() -> Option<C>,
+{
+    let mut first_error = None;
+    loop {
+        match catch_unwind(AssertUnwindSafe(&mut try_unhook)) {
+            Ok(Ok(())) => return (release_context(), first_error),
+            Ok(Err(error)) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            Err(_) => {
+                // Паника при попытке снятия не подтверждает unhook: hook может
+                // оставаться активным, поэтому повторяем попытку.
+                if first_error.is_none() {
+                    first_error = Some(WinError {
+                        message: "паника при снятии hook; снятие не подтверждено".to_string(),
+                    });
+                }
+            }
+        }
+        if catch_unwind(AssertUnwindSafe(&mut wait_before_retry)).is_err() {
+            // Повторная паника в pump/retry также не должна разматывать
+            // installing thread, пока hook не снят. Пауза сохраняет ограничение
+            // частоты повторных попыток.
+            thread::sleep(Duration::from_millis(UNHOOK_RETRY_INTERVAL_MS));
+        }
+    }
+}
+
+fn wait_before_unhook_retry() {
+    // Пока hook потенциально активен, продолжаем неблокирующе обрабатывать
+    // сообщения потока; WM_QUIT поглощается и не завершает поток. Паника в pump
+    // перехватывается и не прерывает recovery.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = pump_available_messages();
+    }));
+    thread::sleep(Duration::from_millis(UNHOOK_RETRY_INTERVAL_MS));
+}
+
+fn finish_hook_lifecycle(
+    hook: &mut HookGuard<'_>,
+    run_error: Option<WinError>,
+    force_poison: bool,
+) -> HookThreadResult {
+    let (context, unhook_error) = complete_stop_with(
+        || hook.unhook(),
+        wait_before_unhook_retry,
+        take_hook_context,
+    );
+
+    // Снятие hook подтверждено: только теперь можно читать статистику и
+    // освобождать контекст с Producer-ом.
+    let report = context.as_ref().map(|context| CaptureReport {
+        stats: *context.core.stats(),
+        terminal: context.core.is_terminal(),
+    });
+    drop(context);
+
+    let poisoned = force_poison || unhook_error.is_some() || report.is_none();
+    let mut failures = Vec::new();
+    if let Some(error) = run_error {
+        failures.push(error.to_string());
+    }
+    if let Some(error) = unhook_error {
+        failures.push(error.to_string());
+    }
+    if report.is_none() {
+        failures.push("TLS-контекст capture hook отсутствует при завершении".to_string());
+    }
+
+    let mut message = String::new();
+    for failure in &failures {
+        if !message.is_empty() {
+            message.push_str("; ");
+        }
+        message.push_str(failure);
+    }
+
+    let result = if failures.is_empty() {
+        Ok(report.expect("отчёт проверен выше"))
+    } else {
+        Err(WinError { message })
+    };
+
+    // Переход шлюза выполняется последним: после него функция не делает
+    // операций, способных паниковать, и не оставляет незавершённый lifecycle.
+    if poisoned {
+        hook.poison_session();
+    } else {
+        hook.finish_session();
+    }
+
+    result
+}
+
+fn cleanup_after_panic(hook: &mut HookGuard<'_>) {
+    let (_context, _error) = complete_stop_with(
+        || hook.unhook(),
+        wait_before_unhook_retry,
+        take_hook_context,
+    );
+    // После паники штатное завершение в Idle запрещено, даже если hook уже
+    // снят: шлюз фиксируется как Poisoned.
+    hook.poison_session();
+}
+
+/// Callback низкоуровневого клавиатурного hook.
+///
+/// В B2 не читает `lParam`, не декодирует `wParam` и не публикует события.
+/// Он только проверяет TLS-контекст без паникующих операций и безусловно
+/// передаёт событие дальше через `CallNextHookEx`.
+unsafe extern "system" fn capture_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION {
+        let _ = CAPTURE_CONTEXT.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some(context) = slot.as_mut() {
+                    // Контекст удерживает Producer на hook-потоке. В B2
+                    // событие не декодируется и не публикуется.
+                    let _ = &mut context.core;
+                }
+            }
+        });
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+struct HookGuard<'a> {
+    hook: Option<HHOOK>,
+    session: Option<HookSession<'a>>,
+}
+
+impl<'a> HookGuard<'a> {
+    fn install(session: HookSession<'a>) -> Result<Self, WinError> {
+        Self::install_with(session, || unsafe {
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_hook_proc), None, 0)
+        })
+    }
+
+    fn install_with<I>(session: HookSession<'a>, install: I) -> Result<Self, WinError>
+    where
+        I: FnOnce() -> windows::core::Result<HHOOK>,
+    {
+        match install() {
+            Ok(hook) => Ok(Self {
+                hook: Some(hook),
+                session: Some(session),
+            }),
+            Err(error) => {
+                session.cancel_before_hook_installed();
+                Err(api_error("SetWindowsHookExW (WH_KEYBOARD_LL)", error))
+            }
+        }
+    }
+
+    fn unhook(&mut self) -> Result<(), WinError> {
+        self.unhook_with(|hook| unsafe { UnhookWindowsHookEx(hook) })
+    }
+
+    fn unhook_with<F>(&mut self, mut unhook: F) -> Result<(), WinError>
+    where
+        F: FnMut(HHOOK) -> windows::core::Result<()>,
+    {
+        let Some(hook) = self.hook else {
+            return Ok(());
+        };
+        match unhook(hook) {
+            Ok(()) => {
+                self.hook = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.poison_session();
+                Err(api_error("UnhookWindowsHookEx", error))
+            }
+        }
+    }
+
+    fn poison_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.poison();
+        }
+    }
+
+    fn finish_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.finish_after_snapshot();
+        }
+    }
+}
+
+impl Drop for HookGuard<'_> {
+    fn drop(&mut self) {
+        // Последняя защита: при ошибке `unhook_with` уже переводит сессию в
+        // Poisoned и сохраняет HHOOK; при успехе оставшийся armed-токен при
+        // уничтожении поля также переведёт шлюз в Poisoned, а не в Idle.
+        let _ = self.unhook();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use als_core::capture::{CaptureCore, CaptureStats};
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::UI::WindowsAndMessaging::HHOOK;
+
+    use super::{
+        capture_hook_thread_with, cleanup_after_panic, complete_stop_with, install_hook_context,
+        spawn_reaper_thread, spawn_reaper_with, start_capture, start_capture_with,
+        take_hook_context, CaptureSession, CaptureSessionInner, HookContext, HookGuard,
+        HookThreadResult, ReadyMessage, WinError, CAPTURE_CONTEXT, HOOK_SESSION_GATE,
+    };
+    use crate::hook::run_keyboard_hook_diagnostic;
+    use crate::hook_session::{HookSessionError, HookSessionGate, HookSessionState};
+
+    static GLOBAL_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_global_hook_tests() -> MutexGuard<'static, ()> {
+        GLOBAL_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wait_for_gate_state(expected: HookSessionState) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if HOOK_SESSION_GATE.state() == expected {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(HOOK_SESSION_GATE.state(), expected);
+    }
+
+    fn fake_hook() -> HHOOK {
+        HHOOK(0x1234usize as *mut c_void)
+    }
+
+    fn fake_win32_error() -> windows::core::Error {
+        windows::core::Error::new(E_FAIL, "mock Win32 failure")
+    }
+
+    struct DropProbe(Arc<AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn set_windows_hook_ex_error_cancels_gate_to_idle() {
+        let gate = HookSessionGate::new();
+        let session = gate.try_acquire().expect("тестовая сессия");
+
+        let error = HookGuard::install_with(session, || Err(fake_win32_error()))
+            .err()
+            .expect("ошибка установки hook");
+
+        assert!(error.to_string().contains("SetWindowsHookExW"));
+        assert_eq!(gate.state(), HookSessionState::Idle);
+        assert!(gate.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn successful_unhook_finishes_only_after_explicit_snapshot_step() {
+        let gate = HookSessionGate::new();
+        let session = gate.try_acquire().expect("тестовая сессия");
+        let mut guard =
+            HookGuard::install_with(session, || Ok(fake_hook())).expect("установка hook");
+
+        assert_eq!(gate.state(), HookSessionState::Running);
+        assert!(guard.hook.is_some());
+
+        guard.unhook_with(|_| Ok(())).expect("успешное снятие");
+        assert!(guard.hook.is_none());
+        assert_eq!(gate.state(), HookSessionState::Running);
+
+        guard.finish_session();
+        assert_eq!(gate.state(), HookSessionState::Idle);
+    }
+
+    #[test]
+    fn unhook_error_poisons_gate_and_retains_handle_until_retry() {
+        let gate = HookSessionGate::new();
+        let session = gate.try_acquire().expect("тестовая сессия");
+        let mut guard =
+            HookGuard::install_with(session, || Ok(fake_hook())).expect("установка hook");
+
+        let error = guard
+            .unhook_with(|_| Err(fake_win32_error()))
+            .expect_err("ошибка снятия");
+        assert!(error.to_string().contains("UnhookWindowsHookEx"));
+        assert!(guard.hook.is_some());
+        assert!(guard.session.is_none());
+        assert_eq!(gate.state(), HookSessionState::Poisoned);
+        assert!(matches!(
+            gate.try_acquire(),
+            Err(HookSessionError::Poisoned)
+        ));
+
+        guard.unhook_with(|_| Ok(())).expect("повторное снятие");
+        assert!(guard.hook.is_none());
+        guard.finish_session();
+        assert_eq!(gate.state(), HookSessionState::Poisoned);
+        assert!(matches!(
+            gate.try_acquire(),
+            Err(HookSessionError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn dropping_confirmed_unhook_without_finish_poisons_gate() {
+        let gate = HookSessionGate::new();
+        let session = gate.try_acquire().expect("тестовая сессия");
+        let mut guard =
+            HookGuard::install_with(session, || Ok(fake_hook())).expect("установка hook");
+        guard.unhook_with(|_| Ok(())).expect("успешное снятие");
+        assert_eq!(gate.state(), HookSessionState::Running);
+
+        drop(guard);
+
+        assert_eq!(gate.state(), HookSessionState::Poisoned);
+        assert!(matches!(
+            gate.try_acquire(),
+            Err(HookSessionError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn panic_cleanup_poisons_gate_even_when_unhook_is_not_needed() {
+        let gate = HookSessionGate::new();
+        let session = gate.try_acquire().expect("тестовая сессия");
+        let mut guard = HookGuard {
+            hook: None,
+            session: Some(session),
+        };
+
+        cleanup_after_panic(&mut guard);
+
+        assert_eq!(gate.state(), HookSessionState::Poisoned);
+        assert!(matches!(
+            gate.try_acquire(),
+            Err(HookSessionError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn failed_unhook_retains_callback_context_and_poisons_gate_until_retry() {
+        let gate = HookSessionGate::new();
+        let session = gate.try_acquire().expect("тестовая сессия");
+        let mut guard =
+            HookGuard::install_with(session, || Ok(fake_hook())).expect("установка hook");
+        assert_eq!(gate.state(), HookSessionState::Running);
+
+        let (core, consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+        assert!(install_hook_context(HookContext { core }));
+        assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_some()));
+
+        let attempts = Cell::new(0usize);
+        let hook_retained_after_failure = Cell::new(false);
+        let context_present_waiting_retry = Cell::new(false);
+        let (context, first_error) = complete_stop_with(
+            || {
+                assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_some()));
+                let attempt = attempts.get() + 1;
+                attempts.set(attempt);
+                if attempt == 1 {
+                    let result = guard.unhook_with(|_| Err(fake_win32_error()));
+                    hook_retained_after_failure.set(guard.hook.is_some());
+                    result
+                } else {
+                    guard.unhook_with(|_| Ok(()))
+                }
+            },
+            || {
+                assert_eq!(gate.state(), HookSessionState::Poisoned);
+                context_present_waiting_retry
+                    .set(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_some()));
+            },
+            take_hook_context,
+        );
+
+        assert_eq!(attempts.get(), 2);
+        assert!(first_error.is_some());
+        assert!(hook_retained_after_failure.get());
+        assert!(context_present_waiting_retry.get());
+        assert_eq!(gate.state(), HookSessionState::Poisoned);
+        assert!(guard.hook.is_none());
+        assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_none()));
+        assert!(context.is_some());
+        drop(context);
+        drop(consumer);
+
+        guard.poison_session();
+        assert!(matches!(
+            gate.try_acquire(),
+            Err(HookSessionError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn drop_returns_control_during_simulated_persistent_unhook_failure() {
+        let (core, consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let thread_stop = Arc::clone(&stop);
+        let join = thread::spawn(move || -> HookThreadResult {
+            while !thread_stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Имитация постоянной ошибки UnhookWindowsHookEx: hook-поток
+            // удерживает контекст и не завершается до принудительного release.
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            drop(core);
+            Err(WinError {
+                message: "постоянная ошибка unhook".to_string(),
+            })
+        });
+        let session = CaptureSession {
+            inner: Some(CaptureSessionInner {
+                consumer,
+                stop: Arc::clone(&stop),
+                join: Some(join),
+            }),
+        };
+
+        let started = Instant::now();
+        drop(session);
+        let elapsed = started.elapsed();
+
+        assert!(stop.load(Ordering::Acquire));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Drop заблокировался на {elapsed:?} при незавершённом hook-потоке"
+        );
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn reaper_releases_resource_only_after_hook_thread_finishes() {
+        let (finish_tx, finish_rx) = mpsc::channel::<()>();
+        let join = thread::spawn(move || -> HookThreadResult {
+            let _ = finish_rx.recv();
+            Err(WinError {
+                message: "тестовый hook-поток".to_string(),
+            })
+        });
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reaper = spawn_reaper_with(join, DropProbe(Arc::clone(&dropped)), spawn_reaper_thread)
+            .expect("создание reaper-потока");
+
+        assert!(!dropped.load(Ordering::Acquire));
+        thread::sleep(Duration::from_millis(20));
+        assert!(!dropped.load(Ordering::Acquire));
+
+        let _ = finish_tx.send(());
+        reaper.join().expect("завершение reaper-потока");
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn reaper_creation_failure_retains_resource_without_premature_drop() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (finish_tx, finish_rx) = mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = mpsc::channel::<()>();
+        let join = thread::spawn(move || -> HookThreadResult {
+            let _ = finish_rx.recv();
+            let _ = finished_tx.send(());
+            Err(WinError {
+                message: "тестовый hook-поток".to_string(),
+            })
+        });
+
+        let result = spawn_reaper_with(join, DropProbe(Arc::clone(&dropped)), |task| {
+            drop(task);
+            Err(io::Error::other("mock reaper spawn failure"))
+        });
+
+        assert!(result.is_err());
+        assert!(!dropped.load(Ordering::Acquire));
+        let _ = finish_tx.send(());
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток должен завершиться");
+        assert!(!dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn panic_in_recovery_pump_keeps_context_until_confirmed_unhook() {
+        let gate = HookSessionGate::new();
+        let session = gate.try_acquire().expect("тестовая сессия");
+        let mut guard =
+            HookGuard::install_with(session, || Ok(fake_hook())).expect("установка hook");
+
+        let (core, consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+        assert!(install_hook_context(HookContext { core }));
+
+        let attempts = Cell::new(0usize);
+        let wait_calls = Cell::new(0usize);
+        let context_present_when_wait_panicked = Cell::new(false);
+        let (context, first_error) = complete_stop_with(
+            || {
+                assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_some()));
+                let attempt = attempts.get() + 1;
+                attempts.set(attempt);
+                if attempt == 1 {
+                    guard.unhook_with(|_| Err(fake_win32_error()))
+                } else {
+                    guard.unhook_with(|_| Ok(()))
+                }
+            },
+            || {
+                wait_calls.set(wait_calls.get() + 1);
+                context_present_when_wait_panicked
+                    .set(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_some()));
+                if wait_calls.get() == 1 {
+                    panic!("mock panic in recovery pump");
+                }
+            },
+            take_hook_context,
+        );
+
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(wait_calls.get(), 1);
+        assert!(first_error.is_some());
+        assert!(context_present_when_wait_panicked.get());
+        assert_eq!(gate.state(), HookSessionState::Poisoned);
+        assert!(guard.hook.is_none());
+        assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_none()));
+        assert!(context.is_some());
+        drop(context);
+        drop(consumer);
+
+        guard.poison_session();
+        assert!(matches!(
+            gate.try_acquire(),
+            Err(HookSessionError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn hook_install_failure_clears_tls_context_and_returns_gate_to_idle() {
+        let _lock = lock_global_hook_tests();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+        assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_none()));
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let result = capture_hook_thread_with(8, stop, ready_tx, |session| {
+            HookGuard::install_with(session, || Err(fake_win32_error()))
+        });
+
+        assert!(result.is_err());
+        match ready_rx.try_recv() {
+            Ok(ReadyMessage::Failed(message)) => {
+                assert!(message.contains("SetWindowsHookExW"));
+            }
+            _ => panic!("ожидалось сообщение об ошибке установки hook"),
+        }
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+        assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_none()));
+    }
+
+    #[test]
+    fn thread_creation_failure_leaves_gate_unchanged() {
+        let _lock = lock_global_hook_tests();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+
+        let error = start_capture_with(8, |_, _, _| Err(io::Error::other("mock spawn failure")))
+            .err()
+            .expect("ошибка создания потока");
+        assert!(error.to_string().contains("создание потока"));
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+
+        let held = HOOK_SESSION_GATE
+            .try_acquire()
+            .expect("шлюз для проверки отсутствия ложного освобождения");
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        let error = start_capture_with(8, |_, _, _| Err(io::Error::other("mock spawn failure")))
+            .err()
+            .expect("ошибка создания потока");
+        assert!(error.to_string().contains("создание потока"));
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        held.cancel_before_hook_installed();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+    }
+
+    #[test]
+    fn invalid_capacity_leaves_gate_idle_and_reports_queue_error() {
+        let _lock = lock_global_hook_tests();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+
+        let error = start_capture(3).err().expect("ошибка ёмкости очереди");
+
+        assert!(error.to_string().contains("очередь capture"));
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+    }
+
+    #[test]
+    fn start_capture_rejects_when_other_hook_session_holds_gate() {
+        let _lock = lock_global_hook_tests();
+        let held = HOOK_SESSION_GATE
+            .try_acquire()
+            .expect("шлюз должен быть свободен для теста");
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        let error = start_capture(8)
+            .err()
+            .expect("вторая hook-сессия должна быть отклонена");
+        assert!(error.to_string().contains("уже выполняется"));
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        held.cancel_before_hook_installed();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+    }
+
+    #[test]
+    fn real_windows_lifecycle_start_stop_restart_and_drop() {
+        let _lock = lock_global_hook_tests();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+
+        let mut session = start_capture(8).expect("реальная установка WH_KEYBOARD_LL");
+        assert_eq!(session.consumer_mut().capacity(), 8);
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        let error = start_capture(4)
+            .err()
+            .expect("повторный start при активной сессии должен быть отклонён");
+        assert!(error.to_string().contains("уже выполняется"));
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        let diagnostic_error = run_keyboard_hook_diagnostic(Duration::from_millis(1))
+            .expect_err("диагностический hook должен быть отклонён активной capture-сессией");
+        assert!(diagnostic_error.to_string().contains("уже выполняется"));
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        let report = session.stop().expect("штатная остановка capture-сессии");
+        assert_eq!(*report.stats(), CaptureStats::default());
+        assert!(!report.is_terminal());
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+
+        let session_after_stop = start_capture(4).expect("start после успешного stop");
+        drop(session_after_stop);
+        wait_for_gate_state(HookSessionState::Idle);
+
+        let session_after_drop = start_capture(1).expect("start после Drop");
+        let report = session_after_drop
+            .stop()
+            .expect("остановка после повторного старта");
+        assert_eq!(*report.stats(), CaptureStats::default());
+        assert!(!report.is_terminal());
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+    }
+}

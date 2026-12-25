@@ -10,6 +10,7 @@
 
 #![cfg(windows)]
 
+pub mod capture_session;
 pub mod focus;
 pub mod hook;
 mod hook_session;
