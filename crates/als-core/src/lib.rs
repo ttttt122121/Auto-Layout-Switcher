@@ -24,5 +24,6 @@ pub mod keyed;
 pub mod modifier;
 pub mod queue;
 pub mod raw_key;
+pub mod stream;
 pub mod translate;
 pub mod typing;
