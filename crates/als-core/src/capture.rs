@@ -3,14 +3,15 @@
 //!
 //! Чистая логика без Windows. [`CaptureCore`] владеет [`Producer`] очереди и
 //! обычными счётчиками `u64`; потоки, атомики, блокировки и выделения памяти
-//! компонент не создаёт. Callback Windows hook в этой задаче не реализован:
-//! вызывающий код (в будущем callback) передаёт `wParam`, `vkCode`, `scanCode`
-//! и `flags` в [`CaptureCore::on_event`].
+//! компонент не создаёт. Callback Windows hook в `als-win` передаёт `wParam`,
+//! `vkCode`, `scanCode` и `flags` в [`CaptureCore::on_event`]; поля `time` и
+//! `dwExtraInfo` не передаются и не читаются.
 //!
 //! # Обработка события
 //!
-//! 1. Если очередь уже терминальна (переполнение или потеря), событие не
-//!    декодируется и не публикуется: [`CaptureOutcome::AlreadyTerminal`].
+//! 1. Если очередь уже терминальна (переполнение, потеря или внутренняя
+//!    потеря), событие не декодируется и не публикуется:
+//!    [`CaptureOutcome::AlreadyTerminal`].
 //! 2. [`decode_hook_event`]. При [`HookDecision::Lost`] вызывается
 //!    [`Producer::mark_lost`], учитывается причина: [`CaptureOutcome::Lost`].
 //! 3. Событие классифицируется ([`classify`]) и публикуется. Если очередь
@@ -19,6 +20,10 @@
 //!
 //! После `Lost` и `Overflowed` обычная публикация невозможна: состояние
 //! терминально (sticky), consumer получает `Pop::Overflowed`.
+//!
+//! Внутренняя потеря ([`CaptureCore::mark_internal_loss`]) переводит очередь в
+//! то же sticky-терминальное состояние вне обработки события: она не создаёт
+//! событие, не увеличивает `received` и не меняет тождество счётчиков событий.
 //!
 //! # Классификация
 //!
@@ -32,13 +37,16 @@
 //!
 //! Хранятся только счётчики: сколько событий получено, опубликовано, потеряно
 //! (по причинам), сколько раз зафиксировано переполнение, сколько событий
-//! пришло после терминального состояния и сколько опубликовано по классам.
-//! Коды клавиш, scan codes, флаги, символы и порядок событий не сохраняются
-//! и не выводятся. `Debug` у [`CaptureCore`] скрывает содержимое.
+//! пришло после терминального состояния, сколько опубликовано по классам и
+//! сколько раз очередь была переведена в терминальное состояние внутренней
+//! потерей. Коды клавиш, scan codes, флаги, символы и порядок событий не
+//! сохраняются и не выводятся. `Debug` у [`CaptureCore`] скрывает содержимое.
 //!
 //! Тождества: `received = published + lost + overflowed + after_terminal`;
 //! сумма `published_by_class` равна `published`; сумма `lost_by_reason`
-//! равна `lost`. Счётчики насыщаются, а не переполняются.
+//! равна `lost`. Внутренняя потеря не является событием и в эти тождества не
+//! входит; в одной сессии она фиксируется не более одного раза. Счётчики
+//! насыщаются, а не переполняются.
 
 use std::fmt;
 
@@ -152,6 +160,7 @@ pub struct CaptureStats {
     lost: u64,
     overflowed: u64,
     after_terminal: u64,
+    internal_losses: u64,
     lost_by_reason: [u64; LostReason::COUNT],
     published_by_class: [u64; EventClass::COUNT],
 }
@@ -182,6 +191,18 @@ impl CaptureStats {
     /// Число событий, пришедших после терминального состояния.
     pub fn after_terminal(&self) -> u64 {
         self.after_terminal
+    }
+
+    /// Число внутренних потерь, которыми очередь была переведена в
+    /// терминальное состояние ([`CaptureCore::mark_internal_loss`]).
+    ///
+    /// Внутренняя потеря не является событием и не входит в `received`:
+    /// тождество `received = published + lost + overflowed + after_terminal`
+    /// сохраняется. В одной сессии счётчик не превышает единицы; повторный
+    /// вызов или вызов после уже наступившего терминального состояния ничего
+    /// не меняет.
+    pub fn internal_losses(&self) -> u64 {
+        self.internal_losses
     }
 
     /// Число потерь по причине.
@@ -266,12 +287,31 @@ impl CaptureCore {
         }
     }
 
+    /// Помечает очередь терминальной из-за внутренней ошибки вне обработки
+    /// события (например, сбоя callback-а hook).
+    ///
+    /// Не создаёт событие и не увеличивает [`CaptureStats::received`].
+    /// Переводит producer в sticky-терминальное состояние и увеличивает
+    /// [`CaptureStats::internal_losses`] на единицу (с насыщением), только
+    /// если очередь ещё не была терминальной. Повторный вызов и вызов после
+    /// обычной потери или переполнения ничего не меняет: тождество
+    /// `received = published + lost + overflowed + after_terminal` остаётся
+    /// прежним.
+    pub fn mark_internal_loss(&mut self) {
+        if self.producer.is_overflowed() {
+            return;
+        }
+        self.producer.mark_lost();
+        bump(&mut self.stats.internal_losses);
+    }
+
     /// Агрегированные счётчики.
     pub fn stats(&self) -> &CaptureStats {
         &self.stats
     }
 
-    /// `true`, если очередь терминальна (переполнение или потеря).
+    /// `true`, если очередь терминальна (переполнение, потеря или внутренняя
+    /// потеря).
     pub fn is_terminal(&self) -> bool {
         self.producer.is_overflowed()
     }
@@ -702,5 +742,114 @@ mod tests {
         assert_eq!(format!("{core:?}"), "CaptureCore { terminal: false, .. }");
         let _ = core.on_event(0x1, 0, 0, 0);
         assert_eq!(format!("{core:?}"), "CaptureCore { terminal: true, .. }");
+    }
+
+    #[test]
+    fn mark_internal_loss_makes_queue_terminal_without_fabricating_event() {
+        let (mut core, mut rx) = CaptureCore::with_capacity(8).unwrap();
+        core.mark_internal_loss();
+
+        assert!(core.is_terminal());
+        assert_eq!(format!("{core:?}"), "CaptureCore { terminal: true, .. }");
+        let s = core.stats();
+        assert_eq!(s.received(), 0);
+        assert_eq!(s.published(), 0);
+        assert_eq!(s.lost(), 0);
+        assert_eq!(s.overflowed(), 0);
+        assert_eq!(s.after_terminal(), 0);
+        assert_eq!(s.internal_losses(), 1);
+        for class in EventClass::ALL {
+            assert_eq!(s.published_by_class(class), 0);
+        }
+        for reason in LostReason::ALL {
+            assert_eq!(s.lost_by_reason(reason), 0);
+        }
+        assert_identities(s);
+        assert_eq!(rx.pop(), Pop::Overflowed);
+        assert_eq!(rx.pop(), Pop::Overflowed);
+    }
+
+    #[test]
+    fn mark_internal_loss_is_idempotent_and_events_after_it_count_as_after_terminal() {
+        const CAPACITY: usize = 4;
+        for occupancy in 0..=CAPACITY {
+            let (mut core, mut rx) = CaptureCore::with_capacity(CAPACITY).unwrap();
+            for i in 0..occupancy {
+                let vk = 1 + i as u32;
+                assert_eq!(
+                    core.on_event(WM_KEYDOWN, vk, 0x1E, 0),
+                    CaptureOutcome::Published(EventClass::Other)
+                );
+            }
+
+            core.mark_internal_loss();
+            assert!(core.is_terminal());
+            for _ in 0..3 {
+                // Событие после терминального состояния не декодируется и не
+                // увеличивает lost, даже если его поля некорректны.
+                assert_eq!(
+                    core.on_event(WM_KEYDOWN, 0, 0, 0),
+                    CaptureOutcome::AlreadyTerminal
+                );
+            }
+            core.mark_internal_loss();
+
+            let s = core.stats();
+            assert_eq!(s.received(), occupancy as u64 + 3);
+            assert_eq!(s.published(), occupancy as u64);
+            assert_eq!(s.lost(), 0);
+            assert_eq!(s.overflowed(), 0);
+            assert_eq!(s.after_terminal(), 3);
+            assert_eq!(s.internal_losses(), 1);
+            assert_eq!(s.published_by_class(EventClass::Other), occupancy as u64);
+            assert_identities(s);
+            assert_eq!(rx.pop(), Pop::Overflowed);
+        }
+    }
+
+    #[test]
+    fn mark_internal_loss_after_existing_terminal_state_does_not_add_loss() {
+        let (mut core, _rx) = CaptureCore::with_capacity(4).unwrap();
+        assert_eq!(
+            core.on_event(WM_KEYDOWN, 0, 0, 0),
+            CaptureOutcome::Lost(LostReason::InvalidVkCode)
+        );
+        core.mark_internal_loss();
+        let s = core.stats();
+        assert_eq!(s.received(), 1);
+        assert_eq!(s.lost(), 1);
+        assert_eq!(s.internal_losses(), 0);
+        assert_identities(s);
+
+        let (mut core, _rx) = CaptureCore::with_capacity(1).unwrap();
+        assert_eq!(
+            core.on_event(WM_KEYDOWN, 0x41, 0x1E, 0),
+            CaptureOutcome::Published(EventClass::Other)
+        );
+        assert_eq!(
+            core.on_event(WM_KEYDOWN, 0x42, 0x1E, 0),
+            CaptureOutcome::Overflowed
+        );
+        core.mark_internal_loss();
+        let s = core.stats();
+        assert_eq!(s.received(), 2);
+        assert_eq!(s.published(), 1);
+        assert_eq!(s.overflowed(), 1);
+        assert_eq!(s.internal_losses(), 0);
+        assert_identities(s);
+    }
+
+    #[test]
+    fn internal_losses_counter_saturates() {
+        let (mut core, _rx) = CaptureCore::with_capacity(2).unwrap();
+        core.stats.internal_losses = u64::MAX;
+        core.mark_internal_loss();
+        assert!(core.is_terminal());
+        assert_eq!(core.stats().internal_losses(), u64::MAX);
+        assert_eq!(core.stats().received(), 0);
+        assert_identities(core.stats());
+
+        core.mark_internal_loss();
+        assert_eq!(core.stats().internal_losses(), u64::MAX);
     }
 }

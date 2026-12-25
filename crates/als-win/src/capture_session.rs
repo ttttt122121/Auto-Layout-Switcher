@@ -1,4 +1,4 @@
-//! Capture-session инфраструктура Windows для `WH_KEYBOARD_LL` (D2.5.2B2).
+//! Capture-session инфраструктура Windows для `WH_KEYBOARD_LL` (D2.5.2B2/B3).
 //!
 //! Модуль создаёт отдельный installing hook thread, ограниченную SPSC-очередь
 //! и владеет её концами по разные стороны:
@@ -8,10 +8,17 @@
 //! * [`Consumer`] находится в возвращаемой [`CaptureSession`] и передаётся
 //!   вызывающему коду, но никогда не доступен callback.
 //!
-//! В B2 callback не читает `lParam`, не декодирует поля события и ничего не
-//! публикует в очередь: он лишь проверяет TLS-контекст и безусловно передаёт
-//! событие дальше через `CallNextHookEx`. Декодирование и публикация относятся
-//! к следующему блоку.
+//! Callback (B3) обрабатывает только `code == HC_ACTION`: проверяет TLS-контекст,
+//! проверяет `lParam` на null и выравнивание и читает только `vkCode`,
+//! `scanCode` и `flags` из `KBDLLHOOKSTRUCT`; поля `time` и `dwExtraInfo` не
+//! читаются. Полный `wParam` передаётся в [`CaptureCore::on_event`], который
+//! декодирует событие и публикует его в очередь. Некорректный указатель
+//! фиксируется как внутренняя потеря ([`CaptureCore::mark_internal_loss`]).
+//! Сбой доступа к TLS, отсутствие контекста или невозможность взять borrow
+//! выставляют `CALLBACK_FAULT`; после подтверждённого снятия hook флаг
+//! фиксируется как внутренняя потеря до построения отчёта. Каждый вызов
+//! callback завершается ровно одним `CallNextHookEx` после освобождения
+//! TLS-borrow.
 //!
 //! Все вызовы `SetWindowsHookExW` и `UnhookWindowsHookEx` выполняются только на
 //! hook-потоке. Пока снятие hook не подтверждено, TLS-контекст и очередь не
@@ -24,7 +31,7 @@
 
 use std::cell::RefCell;
 use std::io;
-use std::mem::ManuallyDrop;
+use std::mem::{align_of, ManuallyDrop};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -40,7 +47,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, HHOOK, MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WM_QUIT,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT,
+    WH_KEYBOARD_LL, WM_QUIT,
 };
 
 use super::{last_os_error, WinError};
@@ -71,7 +79,8 @@ impl CaptureReport {
         &self.stats
     }
 
-    /// Итоговое терминальное состояние очереди (переполнение или потеря).
+    /// Итоговое терминальное состояние очереди (переполнение, потеря или
+    /// внутренняя потеря).
     pub fn is_terminal(&self) -> bool {
         self.terminal
     }
@@ -216,6 +225,14 @@ struct HookContext {
     core: CaptureCore,
 }
 
+/// Защёлка сбоя callback-а на текущую сессию.
+///
+/// Выставляется, если callback не смог получить доступ к TLS, не нашёл
+/// контекст или не смог взять его borrow. Сбрасывается после захвата общего
+/// шлюза для новой сессии и фиксируется как внутренняя потеря после
+/// подтверждённого снятия hook до построения отчёта.
+static CALLBACK_FAULT: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static CAPTURE_CONTEXT: RefCell<Option<HookContext>> = const { RefCell::new(None) };
 }
@@ -319,6 +336,10 @@ where
         Ok(session) => session,
         Err(error) => return fail_before_ready(ready_tx, session_error(error)),
     };
+
+    // Шлюз захвачен: предыдущая hook-сессия завершена, поэтому старую защёлку
+    // сбоя callback-а можно безопасно сбросить до установки контекста и hook.
+    CALLBACK_FAULT.store(false, Ordering::Release);
 
     // Очередь и Producer создаются на hook-потоке.
     let (core, consumer) = match CaptureCore::with_capacity(capacity) {
@@ -556,14 +577,22 @@ fn finish_hook_lifecycle(
     run_error: Option<WinError>,
     force_poison: bool,
 ) -> HookThreadResult {
-    let (context, unhook_error) = complete_stop_with(
+    let (mut context, unhook_error) = complete_stop_with(
         || hook.unhook(),
         wait_before_unhook_retry,
         take_hook_context,
     );
 
-    // Снятие hook подтверждено: только теперь можно читать статистику и
-    // освобождать контекст с Producer-ом.
+    // Снятие hook подтверждено. Сбой callback-а фиксируется как внутренняя
+    // потеря до снятия статистики и освобождения контекста с Producer-ом.
+    if CALLBACK_FAULT.load(Ordering::Acquire) {
+        if let Some(context) = context.as_mut() {
+            context.core.mark_internal_loss();
+        }
+    }
+
+    // Только теперь можно читать статистику и освобождать контекст с
+    // Producer-ом.
     let report = context.as_ref().map(|context| CaptureReport {
         stats: *context.core.stats(),
         terminal: context.core.is_terminal(),
@@ -620,22 +649,72 @@ fn cleanup_after_panic(hook: &mut HookGuard<'_>) {
 
 /// Callback низкоуровневого клавиатурного hook.
 ///
-/// В B2 не читает `lParam`, не декодирует `wParam` и не публикует события.
-/// Он только проверяет TLS-контекст без паникующих операций и безусловно
-/// передаёт событие дальше через `CallNextHookEx`.
+/// Для `HC_ACTION` проверяет TLS-контекст и обрабатывает событие; доступ к
+/// контексту освобождается до вызова `CallNextHookEx`. Каждое событие
+/// безусловно передаётся дальше ровно одним вызовом `CallNextHookEx`.
 unsafe extern "system" fn capture_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION {
-        let _ = CAPTURE_CONTEXT.try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                if let Some(context) = slot.as_mut() {
-                    // Контекст удерживает Producer на hook-потоке. В B2
-                    // событие не декодируется и не публикуется.
-                    let _ = &mut context.core;
-                }
-            }
-        });
+        process_action(wparam.0 as u64, lparam.0);
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Обрабатывает `HC_ACTION` в TLS hook-потока и выставляет `CALLBACK_FAULT`
+/// при сбое доступа к TLS.
+fn process_action(w_param: u64, l_param: isize) {
+    process_action_with(|| {
+        CAPTURE_CONTEXT.try_with(|cell| process_action_in(cell, w_param, l_param))
+    });
+}
+
+/// Фиксирует ошибку доступа к TLS как сбой callback-а.
+fn process_action_with<F, E>(access: F)
+where
+    F: FnOnce() -> Result<(), E>,
+{
+    if access().is_err() {
+        CALLBACK_FAULT.store(true, Ordering::Release);
+    }
+}
+
+/// Обрабатывает действие в уже доступном TLS-слоте или фиксирует сбой borrow
+/// либо отсутствие контекста.
+fn process_action_in(cell: &RefCell<Option<HookContext>>, w_param: u64, l_param: isize) {
+    let Ok(mut slot) = cell.try_borrow_mut() else {
+        CALLBACK_FAULT.store(true, Ordering::Release);
+        return;
+    };
+    let Some(context) = slot.as_mut() else {
+        CALLBACK_FAULT.store(true, Ordering::Release);
+        return;
+    };
+    handle_event(context, w_param, l_param);
+}
+
+/// Проверяет указатель `lParam` и передаёт поля события в [`CaptureCore`].
+///
+/// Некорректный (нулевой или невыровненный) указатель не разыменовывается:
+/// очередь сразу переводится в терминальное состояние внутренней потерей.
+/// Из `KBDLLHOOKSTRUCT` читаются только `vkCode`, `scanCode` и `flags`;
+/// `time` и `dwExtraInfo` не читаются.
+fn handle_event(context: &mut HookContext, w_param: u64, l_param: isize) {
+    let address = l_param as usize;
+    if address == 0 || address % align_of::<KBDLLHOOKSTRUCT>() != 0 {
+        context.core.mark_internal_loss();
+        return;
+    }
+    let ptr = address as *const KBDLLHOOKSTRUCT;
+    // SAFETY: указатель ненулевой и выровнен для KBDLLHOOKSTRUCT; по контракту
+    // WH_KEYBOARD_LL для HC_ACTION lParam указывает на действительный
+    // KBDLLHOOKSTRUCT. Читаются только три разрешённых поля.
+    let (vk_code, scan_code, flags) = unsafe {
+        (
+            std::ptr::addr_of!((*ptr).vkCode).read(),
+            std::ptr::addr_of!((*ptr).scanCode).read(),
+            std::ptr::addr_of!((*ptr).flags).read().0,
+        )
+    };
+    let _ = context.core.on_event(w_param, vk_code, scan_code, flags);
 }
 
 struct HookGuard<'a> {
@@ -713,24 +792,29 @@ impl Drop for HookGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::io;
+    use std::mem::align_of;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use als_core::capture::{CaptureCore, CaptureStats};
+    use als_core::capture::{CaptureCore, CaptureStats, EventClass};
+    use als_core::hook_event::{decode_hook_event, HookDecision, LostReason, WM_KEYDOWN, WM_KEYUP};
+    use als_core::queue::Pop;
+    use als_core::raw_key::{LLKHF_EXTENDED, LLKHF_UP};
     use windows::Win32::Foundation::E_FAIL;
-    use windows::Win32::UI::WindowsAndMessaging::HHOOK;
+    use windows::Win32::UI::WindowsAndMessaging::{HHOOK, KBDLLHOOKSTRUCT, KBDLLHOOKSTRUCT_FLAGS};
 
     use super::{
-        capture_hook_thread_with, cleanup_after_panic, complete_stop_with, install_hook_context,
-        spawn_reaper_thread, spawn_reaper_with, start_capture, start_capture_with,
-        take_hook_context, CaptureSession, CaptureSessionInner, HookContext, HookGuard,
-        HookThreadResult, ReadyMessage, WinError, CAPTURE_CONTEXT, HOOK_SESSION_GATE,
+        capture_hook_thread_with, cleanup_after_panic, complete_stop_with, finish_hook_lifecycle,
+        install_hook_context, process_action_in, process_action_with, spawn_reaper_thread,
+        spawn_reaper_with, start_capture, start_capture_with, take_hook_context, CaptureSession,
+        CaptureSessionInner, HookContext, HookGuard, HookThreadResult, ReadyMessage, WinError,
+        CALLBACK_FAULT, CAPTURE_CONTEXT, HOOK_SESSION_GATE,
     };
     use crate::hook::run_keyboard_hook_diagnostic;
     use crate::hook_session::{HookSessionError, HookSessionGate, HookSessionState};
@@ -741,6 +825,48 @@ mod tests {
         GLOBAL_HOOK_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn reset_callback_fault() {
+        CALLBACK_FAULT.store(false, Ordering::Release);
+    }
+
+    fn hook_data(vk_code: u32, scan_code: u32, flags: u32) -> KBDLLHOOKSTRUCT {
+        KBDLLHOOKSTRUCT {
+            vkCode: vk_code,
+            scanCode: scan_code,
+            flags: KBDLLHOOKSTRUCT_FLAGS(flags),
+            time: 0xDEAD_BEEF,
+            dwExtraInfo: usize::MAX,
+        }
+    }
+
+    fn lparam_of(data: &KBDLLHOOKSTRUCT) -> isize {
+        data as *const KBDLLHOOKSTRUCT as isize
+    }
+
+    fn take_context(cell: &RefCell<Option<HookContext>>) -> HookContext {
+        cell.borrow_mut()
+            .take()
+            .expect("TLS-контекст должен присутствовать")
+    }
+
+    fn assert_stats_consistent(stats: &CaptureStats) {
+        assert_eq!(
+            stats.received(),
+            stats.published() + stats.lost() + stats.overflowed() + stats.after_terminal()
+        );
+        let by_class: u64 = EventClass::ALL
+            .iter()
+            .map(|&class| stats.published_by_class(class))
+            .sum();
+        assert_eq!(by_class, stats.published());
+        let by_reason: u64 = LostReason::ALL
+            .iter()
+            .map(|&reason| stats.lost_by_reason(reason))
+            .sum();
+        assert_eq!(by_reason, stats.lost());
+        assert!(stats.internal_losses() <= 1);
     }
 
     fn wait_for_gate_state(expected: HookSessionState) {
@@ -1160,8 +1286,13 @@ mod tests {
         assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
 
         let report = session.stop().expect("штатная остановка capture-сессии");
-        assert_eq!(*report.stats(), CaptureStats::default());
-        assert!(!report.is_terminal());
+        assert_stats_consistent(report.stats());
+        assert_eq!(
+            report.is_terminal(),
+            report.stats().lost() > 0
+                || report.stats().overflowed() > 0
+                || report.stats().internal_losses() > 0
+        );
         assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
 
         let session_after_stop = start_capture(4).expect("start после успешного stop");
@@ -1172,8 +1303,303 @@ mod tests {
         let report = session_after_drop
             .stop()
             .expect("остановка после повторного старта");
-        assert_eq!(*report.stats(), CaptureStats::default());
-        assert!(!report.is_terminal());
+        assert_stats_consistent(report.stats());
+        assert_eq!(
+            report.is_terminal(),
+            report.stats().lost() > 0
+                || report.stats().overflowed() > 0
+                || report.stats().internal_losses() > 0
+        );
         assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+    }
+
+    #[test]
+    fn callback_decodes_valid_hook_event() {
+        let _lock = lock_global_hook_tests();
+        reset_callback_fault();
+
+        let (core, mut consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+        let cell = RefCell::new(Some(HookContext { core }));
+        let data = hook_data(0x41, 0x1E, LLKHF_EXTENDED);
+        process_action_in(&cell, WM_KEYDOWN, lparam_of(&data));
+
+        assert!(!CALLBACK_FAULT.load(Ordering::Acquire));
+        let context = take_context(&cell);
+        let stats = *context.core.stats();
+        assert_eq!(stats.received(), 1);
+        assert_eq!(stats.published(), 1);
+        assert_eq!(stats.lost(), 0);
+        assert_eq!(stats.overflowed(), 0);
+        assert_eq!(stats.after_terminal(), 0);
+        assert_eq!(stats.internal_losses(), 0);
+        assert_eq!(stats.published_by_class(EventClass::Other), 1);
+        assert!(!context.core.is_terminal());
+        assert_stats_consistent(&stats);
+        drop(context);
+
+        let expected = match decode_hook_event(WM_KEYDOWN, 0x41, 0x1E, LLKHF_EXTENDED) {
+            HookDecision::Event(event) => event,
+            HookDecision::Lost(_) => panic!("тестовое событие должно декодироваться"),
+        };
+        assert_eq!(consumer.pop(), Pop::Event(expected));
+        assert_eq!(consumer.pop(), Pop::Empty);
+    }
+
+    #[test]
+    fn callback_ignores_time_and_extra_info_fields() {
+        let _lock = lock_global_hook_tests();
+        reset_callback_fault();
+        let expected = match decode_hook_event(WM_KEYDOWN, 0x42, 0x30, 0) {
+            HookDecision::Event(event) => event,
+            HookDecision::Lost(_) => panic!("тестовое событие должно декодироваться"),
+        };
+
+        for (time, extra_info) in [
+            (0u32, 0usize),
+            (u32::MAX, usize::MAX),
+            (0x0123_4567, 0x89AB_CDEFusize),
+        ] {
+            let (core, mut consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+            let cell = RefCell::new(Some(HookContext { core }));
+            let data = KBDLLHOOKSTRUCT {
+                vkCode: 0x42,
+                scanCode: 0x30,
+                flags: KBDLLHOOKSTRUCT_FLAGS(0),
+                time,
+                dwExtraInfo: extra_info,
+            };
+            process_action_in(&cell, WM_KEYDOWN, lparam_of(&data));
+
+            assert!(!CALLBACK_FAULT.load(Ordering::Acquire));
+            let context = take_context(&cell);
+            let stats = *context.core.stats();
+            assert_eq!(stats.received(), 1);
+            assert_eq!(stats.published(), 1);
+            assert_eq!(stats.published_by_class(EventClass::Other), 1);
+            assert_stats_consistent(&stats);
+            drop(context);
+            assert_eq!(consumer.pop(), Pop::Event(expected));
+            assert_eq!(consumer.pop(), Pop::Empty);
+        }
+    }
+
+    #[test]
+    fn callback_losses_invalid_message_fields_and_direction() {
+        let _lock = lock_global_hook_tests();
+        reset_callback_fault();
+
+        let cases = [
+            (
+                0x0102u64,
+                0x41u32,
+                0x1Eu32,
+                0u32,
+                LostReason::UnknownMessage,
+            ),
+            (WM_KEYDOWN, 0, 0x1E, 0, LostReason::InvalidVkCode),
+            (WM_KEYDOWN, 0x41, 0x100, 0, LostReason::InvalidScanCode),
+            (WM_KEYDOWN, 0x41, 0x1E, 0x04, LostReason::InvalidFlags),
+            (WM_KEYDOWN, 0x41, 0x1E, 0x02, LostReason::InvalidFlags),
+            (
+                WM_KEYDOWN,
+                0x41,
+                0x1E,
+                LLKHF_UP,
+                LostReason::DirectionMismatch,
+            ),
+            (WM_KEYUP, 0x41, 0x1E, 0, LostReason::DirectionMismatch),
+        ];
+
+        for (w_param, vk_code, scan_code, flags, reason) in cases {
+            let (core, mut consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+            let cell = RefCell::new(Some(HookContext { core }));
+            let data = hook_data(vk_code, scan_code, flags);
+            process_action_in(&cell, w_param, lparam_of(&data));
+
+            assert!(!CALLBACK_FAULT.load(Ordering::Acquire));
+            let context = take_context(&cell);
+            let stats = *context.core.stats();
+            assert_eq!(stats.received(), 1);
+            assert_eq!(stats.published(), 0);
+            assert_eq!(stats.lost(), 1);
+            assert_eq!(stats.lost_by_reason(reason), 1);
+            assert_eq!(stats.overflowed(), 0);
+            assert_eq!(stats.internal_losses(), 0);
+            assert!(context.core.is_terminal());
+            assert_stats_consistent(&stats);
+            drop(context);
+            assert_eq!(consumer.pop(), Pop::Overflowed);
+        }
+    }
+
+    #[test]
+    fn callback_preserves_full_width_wparam() {
+        let _lock = lock_global_hook_tests();
+        reset_callback_fault();
+        let data = hook_data(0x41, 0x1E, 0);
+
+        for w_param in [WM_KEYDOWN | (1u64 << 32), u64::MAX] {
+            let (core, mut consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+            let cell = RefCell::new(Some(HookContext { core }));
+            process_action_in(&cell, w_param, lparam_of(&data));
+
+            assert!(!CALLBACK_FAULT.load(Ordering::Acquire));
+            let context = take_context(&cell);
+            let stats = *context.core.stats();
+            assert_eq!(stats.received(), 1);
+            assert_eq!(stats.published(), 0);
+            assert_eq!(stats.lost(), 1);
+            assert_eq!(stats.lost_by_reason(LostReason::UnknownMessage), 1);
+            assert_eq!(stats.internal_losses(), 0);
+            assert!(context.core.is_terminal());
+            assert_stats_consistent(&stats);
+            drop(context);
+            assert_eq!(consumer.pop(), Pop::Overflowed);
+        }
+    }
+
+    #[test]
+    fn callback_null_or_misaligned_pointer_marks_internal_loss() {
+        let _lock = lock_global_hook_tests();
+        reset_callback_fault();
+        let aligned: u64 = 0;
+        let misaligned = (std::ptr::addr_of!(aligned) as usize + 1) as isize;
+        assert_ne!(
+            misaligned as usize % align_of::<KBDLLHOOKSTRUCT>(),
+            0,
+            "тестовый указатель должен быть невыровнен"
+        );
+
+        for l_param in [0isize, misaligned] {
+            let (core, mut consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+            let cell = RefCell::new(Some(HookContext { core }));
+            process_action_in(&cell, WM_KEYDOWN, l_param);
+
+            assert!(!CALLBACK_FAULT.load(Ordering::Acquire));
+            let context = take_context(&cell);
+            let stats = *context.core.stats();
+            assert_eq!(stats.received(), 0);
+            assert_eq!(stats.published(), 0);
+            assert_eq!(stats.lost(), 0);
+            assert_eq!(stats.overflowed(), 0);
+            assert_eq!(stats.after_terminal(), 0);
+            assert_eq!(stats.internal_losses(), 1);
+            assert!(context.core.is_terminal());
+            assert_stats_consistent(&stats);
+            drop(context);
+            assert_eq!(consumer.pop(), Pop::Overflowed);
+        }
+    }
+
+    #[test]
+    fn callback_fault_latch_covers_tls_missing_context_and_borrow_failure() {
+        let _lock = lock_global_hook_tests();
+
+        reset_callback_fault();
+        process_action_with(|| Err::<(), ()>(()));
+        assert!(CALLBACK_FAULT.load(Ordering::Acquire));
+
+        reset_callback_fault();
+        let empty = RefCell::new(None::<HookContext>);
+        process_action_in(&empty, WM_KEYDOWN, 0);
+        assert!(CALLBACK_FAULT.load(Ordering::Acquire));
+
+        reset_callback_fault();
+        let (core, _consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+        let cell = RefCell::new(Some(HookContext { core }));
+        let held = cell.borrow();
+        process_action_in(&cell, WM_KEYDOWN, 0);
+        assert!(CALLBACK_FAULT.load(Ordering::Acquire));
+        drop(held);
+        let context = take_context(&cell);
+        assert_eq!(context.core.stats().received(), 0);
+        assert_eq!(context.core.stats().internal_losses(), 0);
+        assert!(!context.core.is_terminal());
+        reset_callback_fault();
+    }
+
+    #[test]
+    fn callback_fault_is_finalized_before_report_and_consumer_release() {
+        let _lock = lock_global_hook_tests();
+        reset_callback_fault();
+        let (core, mut consumer) = CaptureCore::with_capacity(8).expect("тестовая очередь");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let join = thread::spawn(move || -> HookThreadResult {
+            let gate = HookSessionGate::new();
+            let session = gate.try_acquire().expect("локальный шлюз теста");
+            assert!(install_hook_context(HookContext { core }));
+            let mut guard = HookGuard {
+                hook: None,
+                session: Some(session),
+            };
+            CALLBACK_FAULT.store(true, Ordering::Release);
+            ready_tx.send(()).expect("сигнал готовности теста");
+            while !thread_stop.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            let report = finish_hook_lifecycle(&mut guard, None, false)?;
+            assert_eq!(gate.state(), HookSessionState::Idle);
+            assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_none()));
+            Ok(report)
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток теста должен быть готов");
+        // До подтверждённого снятия hook внутренняя потеря ещё не применена.
+        assert_eq!(consumer.pop(), Pop::Empty);
+
+        let inner = CaptureSessionInner {
+            consumer,
+            stop,
+            join: Some(join),
+        };
+        let report = inner.finish().expect("отчёт после снятия hook");
+        assert_eq!(report.stats().received(), 0);
+        assert_eq!(report.stats().published(), 0);
+        assert_eq!(report.stats().internal_losses(), 1);
+        assert!(report.is_terminal());
+        assert_stats_consistent(report.stats());
+        reset_callback_fault();
+    }
+
+    #[test]
+    fn new_capture_session_resets_callback_fault_only_after_gate_acquire() {
+        let _lock = lock_global_hook_tests();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+        CALLBACK_FAULT.store(true, Ordering::Release);
+
+        // Пока шлюз занят, отклонённая сессия не сбрасывает защёлку активной.
+        let held = HOOK_SESSION_GATE
+            .try_acquire()
+            .expect("шлюз должен быть свободен для теста");
+        let rejected = start_capture(8)
+            .err()
+            .expect("вторая hook-сессия должна быть отклонена");
+        assert!(rejected.to_string().contains("уже выполняется"));
+        assert!(CALLBACK_FAULT.load(Ordering::Acquire));
+        held.cancel_before_hook_installed();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+
+        // Новая сессия после захвата шлюза сбрасывает защёлку до install hook.
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let result = capture_hook_thread_with(8, stop, ready_tx, |session| {
+            assert!(!CALLBACK_FAULT.load(Ordering::Acquire));
+            HookGuard::install_with(session, || Err(fake_win32_error()))
+        });
+
+        assert!(result.is_err());
+        match ready_rx.try_recv() {
+            Ok(ReadyMessage::Failed(message)) => {
+                assert!(message.contains("SetWindowsHookExW"));
+            }
+            _ => panic!("ожидалось сообщение об ошибке установки hook"),
+        }
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+        assert!(!CALLBACK_FAULT.load(Ordering::Acquire));
+        assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_none()));
+        reset_callback_fault();
     }
 }
