@@ -28,6 +28,14 @@
 //! передаёт ожидание и [`Consumer`] фоновому reaper-потоку и не блокирует
 //! вызывающий поток. Сессия использует общий [`HOOK_SESSION_GATE`] с
 //! диагностическим hook.
+//!
+//! [`start_capture_with_worker`] объединяет capture-сессию с
+//! [`CaptureWorker`](crate::capture_worker::CaptureWorker): [`Consumer`]
+//! передаётся worker-потоку ровно один раз, а [`WorkerSession::stop`] и
+//! reaper в `Drop` сначала дожидаются подтверждённого завершения hook-потока
+//! и только затем останавливают и присоединяют worker. Producer остаётся
+//! исключительно в TLS hook-потока и callback-у недоступны `Consumer` и
+//! worker.
 
 use std::cell::RefCell;
 use std::io;
@@ -52,6 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{last_os_error, WinError};
+use crate::capture_worker::{CaptureWorker, WorkerOutput, WorkerReport};
 use crate::hook_session::{HookSession, HookSessionError, HOOK_SESSION_GATE};
 
 /// `nCode == HC_ACTION` означает, что callback получил событие.
@@ -121,6 +130,27 @@ impl CaptureSession {
             }),
         }
     }
+
+    /// Извлекает владение hook-потоком и [`Consumer`] для передачи worker-у.
+    fn into_parts(mut self) -> CaptureSessionParts {
+        let inner = self
+            .inner
+            .take()
+            .expect("capture-сессия должна быть активной");
+        CaptureSessionParts {
+            consumer: inner.consumer,
+            stop: inner.stop,
+            join: inner
+                .join
+                .expect("активная capture-сессия должна владеть hook-потоком"),
+        }
+    }
+}
+
+struct CaptureSessionParts {
+    consumer: Consumer,
+    stop: Arc<AtomicBool>,
+    join: JoinHandle<HookThreadResult>,
 }
 
 impl Drop for CaptureSession {
@@ -128,6 +158,106 @@ impl Drop for CaptureSession {
         if let Some(inner) = self.inner.take() {
             inner.finish_in_background();
         }
+    }
+}
+
+/// Итоговый отчёт [`WorkerSession`]: результат hook-сессии и worker-а.
+#[derive(Debug)]
+pub struct WorkerSessionReport {
+    capture: Result<CaptureReport, WinError>,
+    worker: WorkerReport,
+}
+
+impl WorkerSessionReport {
+    /// Результат hook-сессии (статистика и терминальное состояние либо ошибка
+    /// снятия hook/потока).
+    pub fn capture(&self) -> Result<CaptureReport, &WinError> {
+        match &self.capture {
+            Ok(report) => Ok(*report),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Успешный отчёт hook-сессии, если он есть.
+    pub fn capture_report(&self) -> Option<CaptureReport> {
+        match &self.capture {
+            Ok(report) => Some(*report),
+            Err(_) => None,
+        }
+    }
+
+    /// Ошибка hook-сессии, если она есть.
+    pub fn capture_error(&self) -> Option<&WinError> {
+        self.capture.as_ref().err()
+    }
+
+    /// Отчёт worker-потока.
+    pub fn worker(&self) -> &WorkerReport {
+        &self.worker
+    }
+
+    /// Разбирает отчёт на результат hook-сессии и отчёт worker-а.
+    pub fn into_parts(self) -> (Result<CaptureReport, WinError>, WorkerReport) {
+        (self.capture, self.worker)
+    }
+}
+
+/// Запущенная capture-сессия с worker-потоком обработки очереди.
+///
+/// Владеет hook-потоком, [`Consumer`] (переданным и принадлежащим
+/// worker-потоку) и worker-потоком. `stop` синхронно останавливает hook-поток и
+/// только после подтверждённого снятия hook останавливает и присоединяет
+/// worker. `Drop` передаёт оба потока reaper-потоку и возвращает управление.
+pub struct WorkerSession {
+    inner: Option<WorkerSessionInner>,
+}
+
+impl WorkerSession {
+    /// Останавливает hook-поток, дожидается подтверждённого снятия hook, затем
+    /// останавливает worker, будит его и дожидается завершения обоих потоков.
+    ///
+    /// Ожидающие в очереди события после остановки могут не обрабатываться.
+    pub fn stop(mut self) -> Result<WorkerSessionReport, WinError> {
+        match self.inner.take() {
+            Some(inner) => Ok(inner.finish()),
+            None => Err(WinError {
+                message: "worker-сессия уже остановлена".to_string(),
+            }),
+        }
+    }
+}
+
+impl Drop for WorkerSession {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            inner.finish_in_background();
+        }
+    }
+}
+
+struct WorkerSessionInner {
+    stop: Arc<AtomicBool>,
+    join: JoinHandle<HookThreadResult>,
+    worker: CaptureWorker,
+}
+
+impl WorkerSessionInner {
+    fn finish(self) -> WorkerSessionReport {
+        self.stop.store(true, Ordering::Release);
+        // Сначала hook-поток должен подтвердить снятие hook. Только после его
+        // завершения можно останавливать worker и освобождать Consumer.
+        let capture = join_hook_thread(self.join);
+        self.worker.stop();
+        let worker = self.worker.join();
+        WorkerSessionReport { capture, worker }
+    }
+
+    fn finish_in_background(self) {
+        self.stop.store(true, Ordering::Release);
+        // При ошибке создания reaper-потока join hook-потока и worker
+        // удерживаются (ManuallyDrop) и не освобождаются, пока hook может быть
+        // активен.
+        let _ = spawn_worker_reaper(self.join, self.worker);
     }
 }
 
@@ -141,12 +271,7 @@ impl CaptureSessionInner {
     fn finish(mut self) -> Result<CaptureReport, WinError> {
         self.stop.store(true, Ordering::Release);
         let result = match self.join.take() {
-            Some(join) => match join.join() {
-                Ok(result) => result,
-                Err(_) => Err(WinError {
-                    message: "поток capture hook завершился паникой".to_string(),
-                }),
-            },
+            Some(join) => join_hook_thread(join),
             None => Err(WinError {
                 message: "поток capture hook уже завершён".to_string(),
             }),
@@ -213,6 +338,52 @@ where
 fn wait_for_hook_thread_and_release<C>(join: JoinHandle<HookThreadResult>, resource: C) {
     let _ = join.join();
     drop(resource);
+}
+
+fn join_hook_thread(join: JoinHandle<HookThreadResult>) -> Result<CaptureReport, WinError> {
+    match join.join() {
+        Ok(result) => result,
+        Err(_) => Err(WinError {
+            message: "поток capture hook завершился паникой".to_string(),
+        }),
+    }
+}
+
+fn spawn_worker_reaper(
+    join: JoinHandle<HookThreadResult>,
+    worker: CaptureWorker,
+) -> io::Result<JoinHandle<()>> {
+    spawn_worker_reaper_with(join, worker, spawn_reaper_thread)
+}
+
+fn spawn_worker_reaper_with<S>(
+    join: JoinHandle<HookThreadResult>,
+    worker: CaptureWorker,
+    spawn: S,
+) -> io::Result<JoinHandle<()>>
+where
+    S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+{
+    // Как у reaper-а capture-сессии: ManuallyDrop сохраняет hook JoinHandle и
+    // worker (вместе с Consumer в worker-потоке/результате) при ошибке создания
+    // reaper-потока, чтобы ничего не освободить при потенциально активном hook.
+    let join = ManuallyDrop::new(join);
+    let worker = ManuallyDrop::new(worker);
+    let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+        let join = ManuallyDrop::into_inner(join);
+        let worker = ManuallyDrop::into_inner(worker);
+        finish_worker_reaper(join, worker);
+    });
+    spawn(task)
+}
+
+fn finish_worker_reaper(join: JoinHandle<HookThreadResult>, worker: CaptureWorker) {
+    // Строгий порядок: join hook-потока (подтверждённое снятие hook), затем
+    // stop worker (флаг и unpark), join worker и только потом освобождение
+    // Consumer и остальных ресурсов.
+    let _ = join.join();
+    worker.stop();
+    let _ = worker.join();
 }
 
 enum ReadyMessage {
@@ -303,6 +474,68 @@ where
             }),
         },
     }
+}
+
+/// Запускает capture-сессию с ограниченной очередью и worker-потоком.
+///
+/// [`Consumer`] создаётся на hook-потоке вместе с [`Producer`] и передаётся
+/// worker-потоку ровно один раз. Возвращаемая [`WorkerSession`] владеет обоими
+/// потоками; callback hook по-прежнему не имеет доступа к `Consumer` и worker.
+/// При ошибке запуска worker уже запущенный hook-поток штатно останавливается
+/// до освобождения очереди.
+pub fn start_capture_with_worker<S>(capacity: usize, sink: S) -> Result<WorkerSession, WinError>
+where
+    S: FnMut(WorkerOutput) + Send + 'static,
+{
+    start_capture_with_worker_with(
+        capacity,
+        sink,
+        spawn_capture_thread,
+        CaptureWorker::start_checked,
+    )
+}
+
+fn start_capture_with_worker_with<S, H, W>(
+    capacity: usize,
+    sink: S,
+    spawn_hook: H,
+    start_worker: W,
+) -> Result<WorkerSession, WinError>
+where
+    S: FnMut(WorkerOutput) + Send + 'static,
+    H: FnOnce(
+        usize,
+        Arc<AtomicBool>,
+        Sender<ReadyMessage>,
+    ) -> io::Result<JoinHandle<HookThreadResult>>,
+    W: FnOnce(Consumer, S) -> Result<CaptureWorker, (io::Error, Consumer, S)>,
+{
+    let session = start_capture_with(capacity, spawn_hook)?;
+    let parts = session.into_parts();
+    let worker = match start_worker(parts.consumer, sink) {
+        Ok(worker) => worker,
+        Err((error, consumer, sink)) => {
+            // Worker не запущен: сначала останавливаем и присоединяем
+            // hook-поток с подтверждённым снятием hook, и только затем
+            // освобождаем Consumer и sink.
+            parts.stop.store(true, Ordering::Release);
+            let hook_result = join_hook_thread(parts.join);
+            drop(consumer);
+            drop(sink);
+            let mut message = format!("создание потока capture worker: {error}");
+            if let Err(hook_error) = hook_result {
+                message.push_str(&format!("; остановка capture hook: {hook_error}"));
+            }
+            return Err(WinError { message });
+        }
+    };
+    Ok(WorkerSession {
+        inner: Some(WorkerSessionInner {
+            stop: parts.stop,
+            join: parts.join,
+            worker,
+        }),
+    })
 }
 
 fn spawn_capture_thread(
@@ -796,25 +1029,31 @@ mod tests {
     use std::ffi::c_void;
     use std::io;
     use std::mem::align_of;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use als_core::capture::{CaptureCore, CaptureStats, EventClass};
+    use als_core::capture::{CaptureCore, CaptureOutcome, CaptureStats, EventClass};
     use als_core::hook_event::{decode_hook_event, HookDecision, LostReason, WM_KEYDOWN, WM_KEYUP};
     use als_core::queue::Pop;
     use als_core::raw_key::{LLKHF_EXTENDED, LLKHF_UP};
+    use als_core::stream::InvalidateReason;
     use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::UI::WindowsAndMessaging::{HHOOK, KBDLLHOOKSTRUCT, KBDLLHOOKSTRUCT_FLAGS};
 
     use super::{
         capture_hook_thread_with, cleanup_after_panic, complete_stop_with, finish_hook_lifecycle,
-        install_hook_context, process_action_in, process_action_with, spawn_reaper_thread,
-        spawn_reaper_with, start_capture, start_capture_with, take_hook_context, CaptureSession,
-        CaptureSessionInner, HookContext, HookGuard, HookThreadResult, ReadyMessage, WinError,
-        CALLBACK_FAULT, CAPTURE_CONTEXT, HOOK_SESSION_GATE,
+        install_hook_context, process_action_in, process_action_with, spawn_capture_thread,
+        spawn_reaper_thread, spawn_reaper_with, spawn_worker_reaper_with, start_capture,
+        start_capture_with, start_capture_with_worker, start_capture_with_worker_with,
+        take_hook_context, CaptureReport, CaptureSession, CaptureSessionInner, HookContext,
+        HookGuard, HookThreadResult, ReadyMessage, WinError, CALLBACK_FAULT, CAPTURE_CONTEXT,
+        HOOK_SESSION_GATE,
+    };
+    use crate::capture_worker::{
+        CaptureWorker, WorkerConfig, WorkerHandle, WorkerOutput, WorkerStatus,
     };
     use crate::hook::run_keyboard_hook_diagnostic;
     use crate::hook_session::{HookSessionError, HookSessionGate, HookSessionState};
@@ -893,6 +1132,25 @@ mod tests {
     impl Drop for DropProbe {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct SendOnDrop(mpsc::Sender<()>);
+
+    impl Drop for SendOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn wait_until<F>(predicate: F, what: &str)
+    where
+        F: Fn() -> bool,
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::yield_now();
         }
     }
 
@@ -1601,5 +1859,642 @@ mod tests {
         assert!(!CALLBACK_FAULT.load(Ordering::Acquire));
         assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_none()));
         reset_callback_fault();
+    }
+
+    #[test]
+    fn real_worker_session_start_stop_and_restart() {
+        let _lock = lock_global_hook_tests();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = DropProbe(Arc::clone(&dropped));
+        let sink = move |_output: WorkerOutput| {
+            let _ = &probe;
+        };
+        let session = start_capture_with_worker(8, sink).expect("реальная worker-сессия");
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+        assert!(!dropped.load(Ordering::Acquire));
+
+        let error = start_capture_with_worker(4, |_output: WorkerOutput| {})
+            .err()
+            .expect("повторный start worker-сессии должен быть отклонён");
+        assert!(error.to_string().contains("уже выполняется"));
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        let report = session.stop().expect("штатная остановка worker-сессии");
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+        assert!(dropped.load(Ordering::Acquire));
+        let capture = report.capture().expect("отчёт capture-сессии");
+        assert_stats_consistent(capture.stats());
+        assert_eq!(
+            capture.is_terminal(),
+            capture.stats().lost() > 0
+                || capture.stats().overflowed() > 0
+                || capture.stats().internal_losses() > 0
+        );
+        assert_eq!(report.worker().status(), WorkerStatus::Stopped);
+
+        let session_after = start_capture_with_worker(4, |_output: WorkerOutput| {})
+            .expect("start после успешной остановки");
+        let report_after = session_after
+            .stop()
+            .expect("остановка после повторного старта");
+        assert_stats_consistent(
+            report_after
+                .capture()
+                .expect("отчёт повторной capture-сессии")
+                .stats(),
+        );
+        assert_eq!(report_after.worker().status(), WorkerStatus::Stopped);
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+    }
+
+    #[test]
+    fn start_capture_with_worker_rejects_when_gate_is_held() {
+        let _lock = lock_global_hook_tests();
+        let held = HOOK_SESSION_GATE
+            .try_acquire()
+            .expect("шлюз должен быть свободен для теста");
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        let error = start_capture_with_worker(8, |_output: WorkerOutput| {})
+            .err()
+            .expect("вторая hook-сессия должна быть отклонена");
+        assert!(error.to_string().contains("уже выполняется"));
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Running);
+
+        held.cancel_before_hook_installed();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+    }
+
+    #[test]
+    fn worker_session_transfers_consumer_once_and_consumes_capture_queue_events() {
+        let caller = thread::current().id();
+        let (hook_tid_tx, hook_tid_rx) = mpsc::channel();
+        let (hook_done_tx, hook_done_rx) = mpsc::channel();
+        let spawn_hook = move |capacity,
+                               stop: Arc<AtomicBool>,
+                               ready_tx: mpsc::Sender<ReadyMessage>| {
+            Ok(thread::spawn(move || -> HookThreadResult {
+                let hook_tid = thread::current().id();
+                let (mut core, consumer) = CaptureCore::with_capacity(capacity).expect("очередь");
+                let outcome = core.on_event(WM_KEYDOWN, 0x41, 0x1E, 0);
+                assert!(matches!(outcome, CaptureOutcome::Published(_)));
+                ready_tx
+                    .send(ReadyMessage::Started(consumer))
+                    .expect("сигнал готовности");
+                let _ = hook_tid_tx.send(hook_tid);
+                while !stop.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                let report = CaptureReport {
+                    stats: *core.stats(),
+                    terminal: core.is_terminal(),
+                };
+                let _ = hook_done_tx.send(());
+                Ok(report)
+            }))
+        };
+        let (out_tx, out_rx) = mpsc::channel();
+        let sink = move |output: WorkerOutput| {
+            let _ = out_tx.send((thread::current().id(), output));
+        };
+        let starts = Arc::new(AtomicUsize::new(0));
+        let starts_worker = Arc::clone(&starts);
+        let session = start_capture_with_worker_with(8, sink, spawn_hook, move |consumer, sink| {
+            starts_worker.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(consumer.capacity(), 8);
+            CaptureWorker::start_checked(consumer, sink)
+        })
+        .expect("worker-сессия с тестовым hook-потоком");
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+
+        let hook_tid = hook_tid_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("id hook-потока");
+        let (worker_tid, output) = out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("вывод worker-а");
+        assert_ne!(worker_tid, caller);
+        assert_ne!(worker_tid, hook_tid);
+        assert_eq!(
+            output,
+            WorkerOutput::Invalidate(InvalidateReason::ModifiersUncertain)
+        );
+
+        let report = session.stop().expect("остановка worker-сессии");
+        hook_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток завершился");
+        let capture = report.capture().expect("отчёт hook-сессии");
+        assert_eq!(capture.stats().received(), 1);
+        assert_eq!(capture.stats().published(), 1);
+        assert_stats_consistent(capture.stats());
+        let worker = report.worker();
+        assert_eq!(worker.status(), WorkerStatus::Stopped);
+        assert_eq!(worker.counters().events(), 1);
+        assert_eq!(worker.counters().invalidates(), 1);
+        assert_eq!(worker.counters().physical_keys(), 0);
+        assert_eq!(worker.counters().terminal_steps(), 0);
+        assert_eq!(worker.terminal_cause(), None);
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn worker_session_stop_waits_for_hook_before_stopping_worker() {
+        let (hook_stopping_tx, hook_stopping_rx) = mpsc::channel();
+        let (hook_release_tx, hook_release_rx) = mpsc::channel();
+        let (hook_done_tx, hook_done_rx) = mpsc::channel();
+        let (sink_drop_tx, sink_drop_rx) = mpsc::channel();
+        let spawn_hook =
+            move |capacity, stop: Arc<AtomicBool>, ready_tx: mpsc::Sender<ReadyMessage>| {
+                Ok(thread::spawn(move || -> HookThreadResult {
+                    let (core, consumer) = CaptureCore::with_capacity(capacity).expect("очередь");
+                    ready_tx
+                        .send(ReadyMessage::Started(consumer))
+                        .expect("сигнал готовности");
+                    while !stop.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    let _ = hook_stopping_tx.send(());
+                    let _ = hook_release_rx.recv();
+                    let report = CaptureReport {
+                        stats: *core.stats(),
+                        terminal: core.is_terminal(),
+                    };
+                    let _ = hook_done_tx.send(());
+                    Ok(report)
+                }))
+            };
+        let sink_probe = SendOnDrop(sink_drop_tx);
+        let handle_slot = Arc::new(Mutex::new(None::<WorkerHandle>));
+        let handle_slot_worker = Arc::clone(&handle_slot);
+        let sink = move |_output: WorkerOutput| {
+            let _ = &sink_probe;
+        };
+        let session = start_capture_with_worker_with(8, sink, spawn_hook, move |consumer, sink| {
+            let worker = CaptureWorker::start_checked(consumer, sink)?;
+            *handle_slot_worker.lock().unwrap() = Some(worker.handle());
+            Ok(worker)
+        })
+        .expect("worker-сессия");
+        let handle = handle_slot.lock().unwrap().take().expect("handle worker-а");
+
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let stopper = thread::spawn(move || {
+            let _ = stop_tx.send(session.stop());
+        });
+        hook_stopping_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток увидел stop");
+        assert_eq!(handle.status(), WorkerStatus::Running);
+        assert!(!handle.is_stop_requested());
+        assert!(stop_rx.try_recv().is_err());
+
+        let _ = hook_release_tx.send(());
+        let result = stop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop завершился")
+            .expect("worker-сессия остановлена");
+        stopper.join().expect("поток stop");
+        assert!(handle.is_stop_requested());
+        assert_eq!(handle.status(), WorkerStatus::Stopped);
+        hook_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток завершился");
+        sink_drop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker-поток завершился и освободил sink");
+        assert!(result.capture().is_ok());
+        assert_eq!(result.worker().status(), WorkerStatus::Stopped);
+    }
+
+    #[test]
+    fn worker_session_drop_uses_reaper_and_does_not_release_resources_early() {
+        let (hook_stopping_tx, hook_stopping_rx) = mpsc::channel();
+        let (hook_release_tx, hook_release_rx) = mpsc::channel();
+        let (hook_done_tx, hook_done_rx) = mpsc::channel();
+        let (sink_drop_tx, sink_drop_rx) = mpsc::channel();
+        let spawn_hook =
+            move |capacity, stop: Arc<AtomicBool>, ready_tx: mpsc::Sender<ReadyMessage>| {
+                Ok(thread::spawn(move || -> HookThreadResult {
+                    let (core, consumer) = CaptureCore::with_capacity(capacity).expect("очередь");
+                    ready_tx
+                        .send(ReadyMessage::Started(consumer))
+                        .expect("сигнал готовности");
+                    while !stop.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    let _ = hook_stopping_tx.send(());
+                    let _ = hook_release_rx.recv();
+                    let report = CaptureReport {
+                        stats: *core.stats(),
+                        terminal: core.is_terminal(),
+                    };
+                    let _ = hook_done_tx.send(());
+                    Ok(report)
+                }))
+            };
+        let sink_probe = SendOnDrop(sink_drop_tx);
+        let handle_slot = Arc::new(Mutex::new(None::<WorkerHandle>));
+        let handle_slot_worker = Arc::clone(&handle_slot);
+        let sink = move |_output: WorkerOutput| {
+            let _ = &sink_probe;
+        };
+        let session = start_capture_with_worker_with(8, sink, spawn_hook, move |consumer, sink| {
+            let worker = CaptureWorker::start_checked(consumer, sink)?;
+            *handle_slot_worker.lock().unwrap() = Some(worker.handle());
+            Ok(worker)
+        })
+        .expect("worker-сессия");
+        let handle = handle_slot.lock().unwrap().take().expect("handle worker-а");
+
+        let (drop_done_tx, drop_done_rx) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            drop(session);
+            let _ = drop_done_tx.send(());
+        });
+        hook_stopping_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток увидел stop при Drop");
+        drop_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Drop не должен блокироваться на hook-потоке");
+        dropper.join().expect("поток Drop");
+        assert_eq!(handle.status(), WorkerStatus::Running);
+        assert!(!handle.is_stop_requested());
+        assert!(sink_drop_rx.try_recv().is_err());
+
+        let _ = hook_release_tx.send(());
+        hook_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток завершился");
+        sink_drop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reaper остановил worker после hook-потока");
+        wait_until(
+            || handle.is_stop_requested() && handle.status().is_stopped(),
+            "reaper остановил worker",
+        );
+        assert_eq!(handle.status(), WorkerStatus::Stopped);
+    }
+
+    #[test]
+    fn worker_reaper_creation_failure_releases_nothing() {
+        let (_core, consumer) = CaptureCore::with_capacity(1).expect("очередь");
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = DropProbe(Arc::clone(&dropped));
+        let config = WorkerConfig::new(1, Duration::from_secs(3600)).expect("настройки worker-а");
+        let worker = match CaptureWorker::start_with_config_checked(
+            consumer,
+            move |_output: WorkerOutput| {
+                let _ = &probe;
+            },
+            config,
+        ) {
+            Ok(worker) => worker,
+            Err(_) => panic!("worker должен запуститься"),
+        };
+        let handle = worker.handle();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let join = thread::spawn(move || -> HookThreadResult {
+            let _ = finish_rx.recv();
+            let _ = finished_tx.send(());
+            Err(WinError {
+                message: "тестовый hook-поток".to_string(),
+            })
+        });
+
+        let result = spawn_worker_reaper_with(join, worker, |task| {
+            drop(task);
+            Err(io::Error::other("mock reaper spawn failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(handle.status(), WorkerStatus::Running);
+        assert!(!handle.is_stop_requested());
+        assert!(!dropped.load(Ordering::Acquire));
+
+        let _ = finish_tx.send(());
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток завершился");
+        assert!(!handle.is_stop_requested());
+        assert_eq!(handle.status(), WorkerStatus::Running);
+        assert!(!dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn worker_startup_failure_cleans_up_started_hook_session() {
+        let _lock = lock_global_hook_tests();
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = DropProbe(Arc::clone(&dropped));
+        let sink = move |_output: WorkerOutput| {
+            let _ = &probe;
+        };
+        let result =
+            start_capture_with_worker_with(8, sink, spawn_capture_thread, |consumer, sink| {
+                Err((
+                    io::Error::other("mock worker spawn failure"),
+                    consumer,
+                    sink,
+                ))
+            });
+        let error = result
+            .err()
+            .expect("запуск worker-а должен завершиться ошибкой");
+        assert!(error.to_string().contains("capture worker"));
+        assert!(dropped.load(Ordering::Acquire));
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+        assert!(CAPTURE_CONTEXT.with(|cell| cell.borrow().is_none()));
+
+        let session = start_capture_with_worker(4, |_output: WorkerOutput| {})
+            .expect("новая сессия после очистки");
+        let report = session.stop().expect("остановка новой сессии");
+        assert!(report.capture().is_ok());
+        assert_eq!(report.worker().status(), WorkerStatus::Stopped);
+        assert_eq!(HOOK_SESSION_GATE.state(), HookSessionState::Idle);
+    }
+
+    #[test]
+    fn worker_startup_failure_waits_for_hook_before_releasing_resources() {
+        let (hook_stopping_tx, hook_stopping_rx) = mpsc::channel();
+        let (hook_release_tx, hook_release_rx) = mpsc::channel();
+        let (hook_done_tx, hook_done_rx) = mpsc::channel();
+        let spawn_hook =
+            move |capacity, stop: Arc<AtomicBool>, ready_tx: mpsc::Sender<ReadyMessage>| {
+                Ok(thread::spawn(move || -> HookThreadResult {
+                    let (core, consumer) = CaptureCore::with_capacity(capacity).expect("очередь");
+                    ready_tx
+                        .send(ReadyMessage::Started(consumer))
+                        .expect("сигнал готовности");
+                    while !stop.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    let _ = hook_stopping_tx.send(());
+                    let _ = hook_release_rx.recv();
+                    let report = CaptureReport {
+                        stats: *core.stats(),
+                        terminal: core.is_terminal(),
+                    };
+                    let _ = hook_done_tx.send(());
+                    Ok(report)
+                }))
+            };
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = DropProbe(Arc::clone(&dropped));
+        let (result_tx, result_rx) = mpsc::channel();
+        let starter = thread::spawn(move || {
+            let result = start_capture_with_worker_with(
+                8,
+                move |_output: WorkerOutput| {
+                    let _ = &probe;
+                },
+                spawn_hook,
+                |consumer, sink| {
+                    Err((
+                        io::Error::other("mock worker spawn failure"),
+                        consumer,
+                        sink,
+                    ))
+                },
+            );
+            let _ = result_tx.send(result.err().map(|error| error.to_string()));
+        });
+
+        hook_stopping_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток увидел stop");
+        assert!(result_rx.try_recv().is_err());
+        assert!(!dropped.load(Ordering::Acquire));
+
+        let _ = hook_release_tx.send(());
+        let message = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ошибка запуска worker-а")
+            .expect("ожидалась ошибка");
+        assert!(message.contains("capture worker"));
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(hook_done_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        starter.join().expect("поток запуска");
+    }
+
+    #[test]
+    fn worker_session_unhook_failure_poisons_gate_and_stops_worker() {
+        let gate = Arc::new(HookSessionGate::new());
+        let gate_thread = Arc::clone(&gate);
+        let spawn_hook = move |capacity,
+                               stop: Arc<AtomicBool>,
+                               ready_tx: mpsc::Sender<ReadyMessage>| {
+            Ok(thread::spawn(move || -> HookThreadResult {
+                let gate_ref: &HookSessionGate = &gate_thread;
+                let session = gate_ref.try_acquire().expect("локальный шлюз");
+                let (mut core, consumer) = CaptureCore::with_capacity(capacity).expect("очередь");
+                let outcome = core.on_event(WM_KEYDOWN, 0x41, 0x1E, 0);
+                assert!(matches!(outcome, CaptureOutcome::Published(_)));
+                assert!(install_hook_context(HookContext { core }));
+                let mut guard =
+                    HookGuard::install_with(session, || Ok(fake_hook())).expect("тестовый hook");
+                ready_tx
+                    .send(ReadyMessage::Started(consumer))
+                    .expect("сигнал готовности");
+                while !stop.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                let attempts = Cell::new(0usize);
+                let (context, first_error) = complete_stop_with(
+                    || {
+                        let attempt = attempts.get() + 1;
+                        attempts.set(attempt);
+                        if attempt == 1 {
+                            guard.unhook_with(|_| Err(fake_win32_error()))
+                        } else {
+                            guard.unhook_with(|_| Ok(()))
+                        }
+                    },
+                    || {},
+                    take_hook_context,
+                );
+                assert_eq!(attempts.get(), 2);
+                let first_error = first_error.expect("первая попытка снятия должна дать ошибку");
+                assert!(guard.hook.is_none());
+                let report = context.as_ref().map(|context| CaptureReport {
+                    stats: *context.core.stats(),
+                    terminal: context.core.is_terminal(),
+                });
+                drop(context);
+                guard.poison_session();
+                assert_eq!(gate_ref.state(), HookSessionState::Poisoned);
+                assert!(report.is_some());
+                Err(first_error)
+            }))
+        };
+        let (out_tx, out_rx) = mpsc::channel();
+        let sink = move |output: WorkerOutput| {
+            let _ = out_tx.send(output);
+        };
+        let session =
+            start_capture_with_worker_with(8, sink, spawn_hook, CaptureWorker::start_checked)
+                .expect("worker-сессия");
+        assert_eq!(
+            out_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("вывод worker-а"),
+            WorkerOutput::Invalidate(InvalidateReason::ModifiersUncertain)
+        );
+
+        let report = session.stop().expect("stop worker-сессии");
+        let error = report
+            .capture()
+            .expect_err("ошибка снятия hook должна сохраниться");
+        assert!(error.to_string().contains("UnhookWindowsHookEx"));
+        assert_eq!(gate.state(), HookSessionState::Poisoned);
+        assert!(matches!(
+            gate.try_acquire(),
+            Err(HookSessionError::Poisoned)
+        ));
+        assert_eq!(report.worker().status(), WorkerStatus::Stopped);
+    }
+
+    #[test]
+    fn worker_panic_does_not_release_hook_resources_early() {
+        let gate = Arc::new(HookSessionGate::new());
+        let gate_thread = Arc::clone(&gate);
+        let stop_slot = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+        let stop_slot_hook = Arc::clone(&stop_slot);
+        let (panic_tx, panic_rx) = mpsc::channel();
+        let (hook_finished_tx, hook_finished_rx) = mpsc::channel();
+        let spawn_hook = move |capacity,
+                               stop: Arc<AtomicBool>,
+                               ready_tx: mpsc::Sender<ReadyMessage>| {
+            *stop_slot_hook.lock().unwrap() = Some(Arc::clone(&stop));
+            Ok(thread::spawn(move || -> HookThreadResult {
+                let gate_ref: &HookSessionGate = &gate_thread;
+                let session = gate_ref.try_acquire().expect("локальный шлюз");
+                let (mut core, consumer) = CaptureCore::with_capacity(capacity).expect("очередь");
+                let outcome = core.on_event(WM_KEYDOWN, 0x41, 0x1E, 0);
+                assert!(matches!(outcome, CaptureOutcome::Published(_)));
+                assert!(install_hook_context(HookContext { core }));
+                let mut guard =
+                    HookGuard::install_with(session, || Ok(fake_hook())).expect("тестовый hook");
+                ready_tx
+                    .send(ReadyMessage::Started(consumer))
+                    .expect("сигнал готовности");
+                while !stop.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                let (context, unhook_error) =
+                    complete_stop_with(|| guard.unhook_with(|_| Ok(())), || {}, take_hook_context);
+                assert!(unhook_error.is_none());
+                let report = context.as_ref().map(|context| CaptureReport {
+                    stats: *context.core.stats(),
+                    terminal: context.core.is_terminal(),
+                });
+                drop(context);
+                guard.finish_session();
+                let _ = hook_finished_tx.send(());
+                report.ok_or_else(|| WinError {
+                    message: "TLS-контекст capture hook отсутствует".to_string(),
+                })
+            }))
+        };
+        let handle_slot = Arc::new(Mutex::new(None::<WorkerHandle>));
+        let handle_slot_worker = Arc::clone(&handle_slot);
+        let sink = move |_output: WorkerOutput| {
+            let _ = panic_tx.send(());
+            panic!("mock worker sink panic");
+        };
+        let session = start_capture_with_worker_with(8, sink, spawn_hook, move |consumer, sink| {
+            let worker = CaptureWorker::start_checked(consumer, sink)?;
+            *handle_slot_worker.lock().unwrap() = Some(worker.handle());
+            Ok(worker)
+        })
+        .expect("worker-сессия");
+        let handle = handle_slot.lock().unwrap().take().expect("handle worker-а");
+
+        panic_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sink worker-а вызван");
+        wait_until(
+            || handle.status().is_faulted(),
+            "worker перешёл в Faulted после паники",
+        );
+        let hook_stop = stop_slot.lock().unwrap().clone().expect("stop flag");
+        assert!(!hook_stop.load(Ordering::Acquire));
+        assert_eq!(gate.state(), HookSessionState::Running);
+        assert!(hook_finished_rx.try_recv().is_err());
+
+        let report = session.stop().expect("остановка worker-сессии");
+        hook_finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток завершился");
+        assert_eq!(gate.state(), HookSessionState::Idle);
+        let capture = report.capture().expect("отчёт hook-сессии");
+        assert_eq!(capture.stats().published(), 1);
+        assert_stats_consistent(capture.stats());
+        assert_eq!(report.worker().status(), WorkerStatus::Faulted);
+        assert_eq!(report.worker().counters().events(), 1);
+    }
+
+    #[test]
+    fn worker_session_repeated_stop_requests_are_safe() {
+        let (hook_done_tx, hook_done_rx) = mpsc::channel();
+        let spawn_hook =
+            move |capacity, stop: Arc<AtomicBool>, ready_tx: mpsc::Sender<ReadyMessage>| {
+                Ok(thread::spawn(move || -> HookThreadResult {
+                    let (core, consumer) = CaptureCore::with_capacity(capacity).expect("очередь");
+                    ready_tx
+                        .send(ReadyMessage::Started(consumer))
+                        .expect("сигнал готовности");
+                    while !stop.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    let report = CaptureReport {
+                        stats: *core.stats(),
+                        terminal: core.is_terminal(),
+                    };
+                    let _ = hook_done_tx.send(());
+                    Ok(report)
+                }))
+            };
+        let handle_slot = Arc::new(Mutex::new(None::<WorkerHandle>));
+        let handle_slot_worker = Arc::clone(&handle_slot);
+        let session = start_capture_with_worker_with(
+            8,
+            |_output: WorkerOutput| {},
+            spawn_hook,
+            move |consumer, sink| {
+                let worker = CaptureWorker::start_checked(consumer, sink)?;
+                *handle_slot_worker.lock().unwrap() = Some(worker.handle());
+                Ok(worker)
+            },
+        )
+        .expect("worker-сессия");
+        let handle = handle_slot.lock().unwrap().take().expect("handle worker-а");
+
+        for _ in 0..3 {
+            handle.stop();
+        }
+        let extra = handle.clone();
+        thread::spawn(move || extra.stop())
+            .join()
+            .expect("поток повторного stop");
+        wait_until(
+            || handle.status().is_stopped(),
+            "worker остановлен повторными запросами",
+        );
+
+        let report = session.stop().expect("stop worker-сессии");
+        assert!(report.capture().is_ok());
+        assert_eq!(report.worker().status(), WorkerStatus::Stopped);
+        for _ in 0..3 {
+            handle.stop();
+        }
+        assert!(handle.is_stop_requested());
+        assert_eq!(handle.status(), WorkerStatus::Stopped);
+        hook_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook-поток завершился");
     }
 }

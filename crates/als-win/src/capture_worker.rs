@@ -32,7 +32,7 @@ use std::fmt;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 
@@ -331,8 +331,15 @@ impl fmt::Debug for WorkerHandle {
 /// отделяется.
 pub struct CaptureWorker {
     handle: WorkerHandle,
-    join: Option<JoinHandle<WorkerReport>>,
+    join: Option<JoinHandle<WorkerThreadOutcome>>,
 }
+
+struct WorkerThreadOutcome {
+    report: WorkerReport,
+    consumer: Consumer,
+}
+
+type WorkerStartFailure<S> = (io::Error, Consumer, S);
 
 impl CaptureWorker {
     /// Запускает worker с настройками по умолчанию, забирая [`Consumer`].
@@ -352,16 +359,79 @@ impl CaptureWorker {
     where
         S: FnMut(WorkerOutput) + Send + 'static,
     {
+        Self::start_with_config_checked(consumer, sink, config)
+            .map_err(|(error, _consumer, _sink)| error)
+    }
+
+    /// Запускает worker с настройками по умолчанию, возвращая захваченные
+    /// ресурсы при ошибке создания потока.
+    pub(crate) fn start_checked<S>(
+        consumer: Consumer,
+        sink: S,
+    ) -> Result<Self, WorkerStartFailure<S>>
+    where
+        S: FnMut(WorkerOutput) + Send + 'static,
+    {
+        Self::start_with_config_checked(consumer, sink, WorkerConfig::default())
+    }
+
+    /// Запускает worker с явными настройками, возвращая [`Consumer`] и sink
+    /// при ошибке создания потока до запуска worker-потока.
+    pub(crate) fn start_with_config_checked<S>(
+        consumer: Consumer,
+        sink: S,
+        config: WorkerConfig,
+    ) -> Result<Self, WorkerStartFailure<S>>
+    where
+        S: FnMut(WorkerOutput) + Send + 'static,
+    {
+        Self::start_with_config_inner(consumer, sink, config, spawn_worker_thread)
+    }
+
+    fn start_with_config_inner<S, F>(
+        consumer: Consumer,
+        sink: S,
+        config: WorkerConfig,
+        spawn: F,
+    ) -> Result<Self, WorkerStartFailure<S>>
+    where
+        S: FnMut(WorkerOutput) + Send + 'static,
+        F: FnOnce(
+            Box<dyn FnOnce() -> WorkerThreadOutcome + Send + 'static>,
+        ) -> io::Result<JoinHandle<WorkerThreadOutcome>>,
+    {
         let shared = Arc::new(WorkerShared::new());
         let worker_shared = Arc::clone(&shared);
-        let join = thread::Builder::new()
-            .name(WORKER_THREAD_NAME.to_string())
-            .spawn(move || worker_entry(consumer, sink, config, worker_shared))?;
-        let _ = shared.thread.set(join.thread().clone());
-        Ok(Self {
-            handle: WorkerHandle { shared },
-            join: Some(join),
-        })
+        // При ошибке создания потока замыкание уничтожается до запуска
+        // worker-а; слот позволяет вернуть Consumer и sink вызывающему коду,
+        // не освобождая их раньше подтверждённого завершения hook-потока.
+        let startup = Arc::new(Mutex::new(Some((consumer, sink))));
+        let worker_startup = Arc::clone(&startup);
+        let task: Box<dyn FnOnce() -> WorkerThreadOutcome + Send + 'static> = Box::new(move || {
+            let (consumer, sink) = worker_startup
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("параметры worker-а должны быть доступны один раз");
+            worker_entry(consumer, sink, config, worker_shared)
+        });
+        match spawn(task) {
+            Ok(join) => {
+                let _ = shared.thread.set(join.thread().clone());
+                Ok(Self {
+                    handle: WorkerHandle { shared },
+                    join: Some(join),
+                })
+            }
+            Err(error) => {
+                let (consumer, sink) = startup
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    .expect("параметры worker-а должны остаться при ошибке spawn");
+                Err((error, consumer, sink))
+            }
+        }
     }
 
     /// Возвращает клонируемый управляющий дескриптор.
@@ -384,7 +454,10 @@ impl CaptureWorker {
         self.handle.stop();
         match self.join.take() {
             Some(join) => match join.join() {
-                Ok(report) => report,
+                Ok(WorkerThreadOutcome { report, consumer }) => {
+                    drop(consumer);
+                    report
+                }
                 Err(_) => {
                     self.handle.shared.finish_faulted();
                     WorkerReport::faulted()
@@ -403,8 +476,9 @@ impl Drop for CaptureWorker {
     fn drop(&mut self) {
         self.handle.stop();
         if let Some(join) = self.join.take() {
-            if join.join().is_err() {
-                self.handle.shared.finish_faulted();
+            match join.join() {
+                Ok(WorkerThreadOutcome { consumer, .. }) => drop(consumer),
+                Err(_) => self.handle.shared.finish_faulted(),
             }
         }
     }
@@ -419,46 +493,53 @@ impl fmt::Debug for CaptureWorker {
     }
 }
 
+fn spawn_worker_thread(
+    task: Box<dyn FnOnce() -> WorkerThreadOutcome + Send + 'static>,
+) -> io::Result<JoinHandle<WorkerThreadOutcome>> {
+    thread::Builder::new()
+        .name(WORKER_THREAD_NAME.to_string())
+        .spawn(task)
+}
+
 fn worker_entry<S>(
     consumer: Consumer,
     sink: S,
     config: WorkerConfig,
     shared: Arc<WorkerShared>,
-) -> WorkerReport
+) -> WorkerThreadOutcome
 where
     S: FnMut(WorkerOutput) + Send + 'static,
 {
-    let panic_shared = Arc::clone(&shared);
-    guard_worker(&panic_shared, move || {
-        worker_main(consumer, sink, config, shared)
-    })
-}
-
-fn guard_worker<F>(shared: &WorkerShared, run: F) -> WorkerReport
-where
-    F: FnOnce() -> WorkerReport,
-{
-    match catch_unwind(AssertUnwindSafe(run)) {
+    let mut consumer = consumer;
+    let mut sink = sink;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        worker_main(&mut consumer, &mut sink, config, &shared)
+    }));
+    let report = match outcome {
         Ok(report) => report,
         Err(_) => {
             shared.finish_faulted();
             WorkerReport::faulted()
         }
-    }
+    };
+    // Consumer возвращается вместе с отчётом и остаётся внутри результата
+    // потока до `join`/`Drop` владельца: паника или раннее завершение worker-а
+    // не освобождает его раньше подтверждённого завершения hook-потока.
+    WorkerThreadOutcome { report, consumer }
 }
 
 fn worker_main<S>(
-    mut consumer: Consumer,
-    mut sink: S,
+    consumer: &mut Consumer,
+    sink: &mut S,
     config: WorkerConfig,
-    shared: Arc<WorkerShared>,
+    shared: &WorkerShared,
 ) -> WorkerReport
 where
     S: FnMut(WorkerOutput) + Send + 'static,
 {
     let mut processor = StreamProcessor::new();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        run_worker_loop(&mut consumer, &mut processor, &mut sink, &config, &shared)
+        run_worker_loop(consumer, &mut processor, sink, &config, shared)
     }));
     let exit = match outcome {
         Ok(exit) => exit,
@@ -1022,5 +1103,42 @@ mod tests {
             format!("{:?}", WorkerOutput::Terminal(TerminalCause::Overflowed)),
             "WorkerOutput::Terminal(Overflowed)"
         );
+    }
+
+    #[test]
+    fn startup_spawn_failure_returns_consumer_and_sink_without_dropping() {
+        let (_producer, consumer) = channel(8).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = DropProbe(Arc::clone(&dropped));
+        let sink = move |_output: WorkerOutput| {
+            let _ = &probe;
+        };
+        let result = CaptureWorker::start_with_config_inner(
+            consumer,
+            sink,
+            WorkerConfig::default(),
+            |task| {
+                drop(task);
+                Err(std::io::Error::other("mock worker spawn failure"))
+            },
+        );
+
+        match result {
+            Ok(_) => panic!("запуск worker-а должен завершиться ошибкой"),
+            Err((error, consumer, sink)) => {
+                assert!(error.to_string().contains("mock worker spawn failure"));
+                assert_eq!(consumer.capacity(), 8);
+                assert!(
+                    !dropped.load(Ordering::Acquire),
+                    "Consumer и sink должны быть возвращены до освобождения"
+                );
+                drop(consumer);
+                drop(sink);
+                assert!(
+                    dropped.load(Ordering::Acquire),
+                    "sink освобождается только после решения вызывающего кода"
+                );
+            }
+        }
     }
 }
