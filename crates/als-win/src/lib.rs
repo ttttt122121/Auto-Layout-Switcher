@@ -19,8 +19,9 @@ mod hook_session;
 use std::fmt;
 use std::mem::size_of;
 
-use als_core::key::{build_key_state_from_modifiers, KeyStroke, ScanCode};
+use als_core::key::{build_key_state, build_key_state_from_modifiers, KeyStroke, ScanCode};
 use als_core::keyed::BufferedWord;
+use als_core::physical_word::PhysicalSequence;
 use als_core::translate::{
     classify, resolve_single_char, ResolveCharError, TranslateError, TranslateOutcome,
     UNIT_BUFFER_LEN,
@@ -313,6 +314,158 @@ pub fn translate_keystroke_to_char(
     resolve_key_translation(result.translation)
 }
 
+/// Причина, по которой клавиша непригодна как буква для раскладки.
+///
+/// Варианты не содержат символов, scan code и содержимого перевода, поэтому
+/// `Debug` и `Display` ничего не раскрывают.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LetterKeyError {
+    /// Один из четырёх вариантов не удалось свести к одному символу.
+    Translation(KeyStrokeCharError),
+    /// Хотя бы один из четырёх вариантов не является буквой.
+    NotLetter,
+    /// Варианты не эквивалентны друг другу без учёта регистра.
+    CaseMismatch,
+}
+
+impl fmt::Display for LetterKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Translation(error) => write!(f, "{error}"),
+            Self::NotLetter => f.write_str("один из вариантов клавиши не является буквой"),
+            Self::CaseMismatch => f.write_str("варианты клавиши различаются без учёта регистра"),
+        }
+    }
+}
+
+impl std::error::Error for LetterKeyError {}
+
+/// Ошибка преобразования всей физической последовательности в одной раскладке.
+///
+/// Варианты не содержат символов и scan code. Частичное слово никогда не
+/// возвращается: любая непригодная клавиша отклоняет всю последовательность.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhysicalSequenceError {
+    /// Пустая последовательность не превращается в слово.
+    Empty,
+    /// Клавиша с указанным индексом непригодна.
+    Key { index: usize, error: LetterKeyError },
+}
+
+impl fmt::Display for PhysicalSequenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("физическая последовательность пуста"),
+            Self::Key { index, error } => write!(f, "клавиша {index} непригодна: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PhysicalSequenceError {}
+
+/// Unicode-эквивалентность односимвольных значений без учёта регистра.
+///
+/// Сравниваются Unicode-отображения нижнего или верхнего регистра, а не
+/// ASCII-регистр.
+fn case_equivalent(left: char, right: char) -> bool {
+    if left == right {
+        return true;
+    }
+    left.to_lowercase().eq(right.to_lowercase()) || left.to_uppercase().eq(right.to_uppercase())
+}
+
+/// Принимает клавишу как букву, только если все четыре варианта Shift/CapsLock
+/// дали по одному символу, все символы — буквы и все эквивалентны без учёта
+/// регистра. Возвращается символ базового варианта (Shift off, CapsLock off).
+///
+/// Чистая функция без Windows API: используется [`translate_physical_sequence`]
+/// и тестируется отдельно.
+fn resolve_letter_variants(
+    variants: [Result<char, KeyStrokeCharError>; 4],
+) -> Result<char, LetterKeyError> {
+    let mut letters = ['\0'; 4];
+    for (slot, variant) in letters.iter_mut().zip(variants) {
+        *slot = variant.map_err(LetterKeyError::Translation)?;
+    }
+    if letters.iter().any(|letter| !letter.is_alphabetic()) {
+        return Err(LetterKeyError::NotLetter);
+    }
+    for left in 0..letters.len() {
+        for right in (left + 1)..letters.len() {
+            if !case_equivalent(letters[left], letters[right]) {
+                return Err(LetterKeyError::CaseMismatch);
+            }
+        }
+    }
+    Ok(letters[0])
+}
+
+/// Преобразует последовательность нажатий в буквенное слово через переданный
+/// преобразователь одного варианта.
+///
+/// Чистая функция без Windows API: для каждой клавиши независимо вычисляются
+/// четыре состояния (Shift off/on × CapsLock off/on). Сохранённые в `KeyStroke`
+/// модификаторы не читаются: учитываются только scan code и `extended`.
+/// Ошибка любой клавиши или пустая последовательность отклоняют всё слово.
+fn translate_strokes<I, F>(strokes: I, mut translate: F) -> Result<String, PhysicalSequenceError>
+where
+    I: IntoIterator<Item = KeyStroke>,
+    F: FnMut(ScanCode, bool, &[u8; 256]) -> Result<char, KeyStrokeCharError>,
+{
+    let key_states = [
+        build_key_state(false, false),
+        build_key_state(true, false),
+        build_key_state(false, true),
+        build_key_state(true, true),
+    ];
+    let mut word = String::new();
+    let mut saw_key = false;
+    for (index, stroke) in strokes.into_iter().enumerate() {
+        saw_key = true;
+        let variants = [
+            translate(stroke.scan_code, stroke.extended, &key_states[0]),
+            translate(stroke.scan_code, stroke.extended, &key_states[1]),
+            translate(stroke.scan_code, stroke.extended, &key_states[2]),
+            translate(stroke.scan_code, stroke.extended, &key_states[3]),
+        ];
+        let letter = resolve_letter_variants(variants)
+            .map_err(|error| PhysicalSequenceError::Key { index, error })?;
+        word.push(letter);
+    }
+    if !saw_key {
+        return Err(PhysicalSequenceError::Empty);
+    }
+    Ok(word)
+}
+
+/// Преобразует всю физическую последовательность в буквенное слово для явно
+/// переданной установленной раскладки.
+///
+/// Для каждой клавиши используются только `scan_code` и `extended` из
+/// [`PhysicalSequence`]; снимок модификаторов из `PhysicalKeyId`/`KeyStroke`
+/// игнорируется. Независимо вычисляются четыре варианта Shift/CapsLock через
+/// существующий [`translate_scan_code`] (`MapVirtualKeyExW` и `ToUnicodeEx` с
+/// флагом 4, не изменяющим состояние клавиатуры) и [`resolve_key_translation`].
+/// Клавиша принимается, только если все четыре варианта дали по одной букве,
+/// эквивалентной без учёта регистра; возвращается символ варианта Shift off,
+/// CapsLock off. Dead key, несколько символов, некорректная UTF-16, отсутствие
+/// символа, не-буква или расхождение вариантов отклоняют клавишу, а ошибка
+/// любой клавиши отклоняет всю последовательность без частичного слова.
+///
+/// Раскладки обрабатываются независимо: используется только переданный
+/// `layout` (обычно элемент [`installed_layouts`]), без выбора активной
+/// раскладки и без подмены результата другой раскладкой. Нормализация,
+/// транслитерация и автоматическая подмена символов не выполняются.
+pub fn translate_physical_sequence(
+    layout: &InstalledLayout,
+    sequence: &PhysicalSequence,
+) -> Result<String, PhysicalSequenceError> {
+    translate_strokes(sequence.iter(), |scan_code, extended, key_state| {
+        let result = translate_scan_code(layout, scan_code, extended, key_state);
+        resolve_key_translation(result.translation)
+    })
+}
+
 /// Обрабатывает одно событие вызывающего слоя C3 для явно переданной раскладки.
 ///
 /// Для [`TypingEvent::Character`] вызывает [`translate_keystroke_to_char`]; любая
@@ -332,6 +485,10 @@ pub fn handle_typing_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use als_core::key::{Modifiers, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN};
+    use als_core::physical_word::{
+        PhysicalKeyClass, PhysicalKeyId, PhysicalSequence, PhysicalWord, PhysicalWordEvent,
+    };
 
     fn text(units: &[u16]) -> KeyTranslation {
         KeyTranslation::Translated(TranslateOutcome::Text {
@@ -446,5 +603,339 @@ mod tests {
         assert_eq!(display, "результат содержит несколько символов");
         assert!(!debug.contains('q') && !debug.contains('w'));
         assert!(!display.contains('q') && !display.contains('w'));
+    }
+
+    fn ok(letter: char) -> Result<char, KeyStrokeCharError> {
+        Ok(letter)
+    }
+
+    fn resolve_err(error: ResolveCharError) -> Result<char, KeyStrokeCharError> {
+        Err(KeyStrokeCharError::Resolve(error))
+    }
+
+    fn stroke(scan_code: u8, extended: bool) -> KeyStroke {
+        KeyStroke::new(
+            ScanCode::new(scan_code).unwrap(),
+            extended,
+            Modifiers::default(),
+        )
+    }
+
+    fn physical_sequence(keys: &[(u8, bool, Modifiers)]) -> PhysicalSequence {
+        let mut word = PhysicalWord::new();
+        for &(scan_code, extended, modifiers) in keys {
+            let key = PhysicalKeyId::new(scan_code, extended, modifiers);
+            assert!(word
+                .handle(PhysicalWordEvent::KeyDown {
+                    key,
+                    class: PhysicalKeyClass::CandidateLetter,
+                })
+                .is_none());
+            assert!(word.handle(PhysicalWordEvent::KeyUp { key }).is_none());
+        }
+        let boundary = PhysicalKeyId::new(0x39, false, Modifiers::default());
+        let sequence = word
+            .handle(PhysicalWordEvent::KeyDown {
+                key: boundary,
+                class: PhysicalKeyClass::WordBoundary,
+            })
+            .expect("непустая последовательность");
+        assert!(word
+            .handle(PhysicalWordEvent::KeyUp { key: boundary })
+            .is_none());
+        sequence
+    }
+
+    #[test]
+    fn four_case_variants_of_one_letter_are_accepted() {
+        for (variants, expected) in [
+            ([ok('a'), ok('A'), ok('A'), ok('a')], 'a'),
+            ([ok('я'), ok('Я'), ok('Я'), ok('я')], 'я'),
+            ([ok('σ'), ok('Σ'), ok('Σ'), ok('σ')], 'σ'),
+            ([ok('ß'), ok('ẞ'), ok('ẞ'), ok('ß')], 'ß'),
+        ] {
+            assert_eq!(resolve_letter_variants(variants), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn four_identical_letters_are_accepted() {
+        assert_eq!(
+            resolve_letter_variants([ok('Ж'), ok('Ж'), ok('Ж'), ok('Ж')]),
+            Ok('Ж')
+        );
+        assert_eq!(
+            resolve_letter_variants([ok('A'), ok('A'), ok('A'), ok('A')]),
+            Ok('A')
+        );
+    }
+
+    #[test]
+    fn different_letters_are_rejected() {
+        assert_eq!(
+            resolve_letter_variants([ok('a'), ok('b'), ok('a'), ok('a')]),
+            Err(LetterKeyError::CaseMismatch)
+        );
+        assert_eq!(
+            resolve_letter_variants([ok('я'), ok('ю'), ok('Я'), ok('я')]),
+            Err(LetterKeyError::CaseMismatch)
+        );
+    }
+
+    #[test]
+    fn letter_and_punctuation_are_rejected() {
+        assert_eq!(
+            resolve_letter_variants([ok('a'), ok('.'), ok('A'), ok('a')]),
+            Err(LetterKeyError::NotLetter)
+        );
+        assert_eq!(
+            resolve_letter_variants([ok('я'), ok('Я'), ok('-'), ok('я')]),
+            Err(LetterKeyError::NotLetter)
+        );
+    }
+
+    #[test]
+    fn missing_character_rejects_key() {
+        assert_eq!(
+            resolve_letter_variants([
+                resolve_err(ResolveCharError::NoCharacter),
+                ok('a'),
+                ok('A'),
+                ok('a'),
+            ]),
+            Err(LetterKeyError::Translation(KeyStrokeCharError::Resolve(
+                ResolveCharError::NoCharacter
+            )))
+        );
+    }
+
+    #[test]
+    fn dead_key_rejects_key() {
+        assert_eq!(
+            resolve_letter_variants([
+                ok('a'),
+                resolve_err(ResolveCharError::DeadKey),
+                ok('A'),
+                ok('a'),
+            ]),
+            Err(LetterKeyError::Translation(KeyStrokeCharError::Resolve(
+                ResolveCharError::DeadKey
+            )))
+        );
+    }
+
+    #[test]
+    fn multiple_characters_reject_key() {
+        assert_eq!(
+            resolve_letter_variants([
+                ok('a'),
+                ok('A'),
+                resolve_err(ResolveCharError::MultipleCharacters),
+                ok('a'),
+            ]),
+            Err(LetterKeyError::Translation(KeyStrokeCharError::Resolve(
+                ResolveCharError::MultipleCharacters
+            )))
+        );
+    }
+
+    #[test]
+    fn invalid_utf16_rejects_key() {
+        assert_eq!(
+            resolve_letter_variants([
+                ok('a'),
+                ok('A'),
+                ok('A'),
+                resolve_err(ResolveCharError::InvalidUtf16),
+            ]),
+            Err(LetterKeyError::Translation(KeyStrokeCharError::Resolve(
+                ResolveCharError::InvalidUtf16
+            )))
+        );
+    }
+
+    #[test]
+    fn windows_translation_errors_reject_key() {
+        let translate_error = TranslateError {
+            reported: 9,
+            capacity: 8,
+        };
+        assert_eq!(
+            resolve_letter_variants([
+                Err(KeyStrokeCharError::NoVirtualKey),
+                ok('a'),
+                ok('A'),
+                ok('a'),
+            ]),
+            Err(LetterKeyError::Translation(
+                KeyStrokeCharError::NoVirtualKey
+            ))
+        );
+        assert_eq!(
+            resolve_letter_variants([
+                ok('a'),
+                ok('A'),
+                Err(KeyStrokeCharError::Translate(translate_error.clone())),
+                ok('a'),
+            ]),
+            Err(LetterKeyError::Translation(KeyStrokeCharError::Translate(
+                translate_error
+            )))
+        );
+    }
+
+    #[test]
+    fn unicode_case_equivalence_is_not_ascii_only() {
+        assert!(case_equivalent('Ä', 'ä'));
+        assert!(case_equivalent('Я', 'я'));
+        assert!(case_equivalent('Σ', 'ς'));
+        assert!(case_equivalent('ẞ', 'ß'));
+        assert!(!case_equivalent('a', 'b'));
+        assert!(!case_equivalent('я', 'ю'));
+    }
+
+    #[test]
+    fn errors_do_not_expose_letters_or_scan_codes() {
+        let error = resolve_letter_variants([ok('q'), ok('W'), ok('q'), ok('q')]).unwrap_err();
+        assert_eq!(error, LetterKeyError::CaseMismatch);
+        let sequence_error = PhysicalSequenceError::Key { index: 3, error };
+        for rendered in [format!("{sequence_error:?}"), sequence_error.to_string()] {
+            assert!(!rendered.contains('q'));
+            assert!(!rendered.contains('W'));
+            assert!(!rendered.contains("0x"));
+        }
+        assert_eq!(
+            PhysicalSequenceError::Empty.to_string(),
+            "физическая последовательность пуста"
+        );
+    }
+
+    #[test]
+    fn empty_sequence_is_rejected_without_calling_translator() {
+        let mut calls = 0;
+        let result = translate_strokes(std::iter::empty::<KeyStroke>(), |_, _, _| {
+            calls += 1;
+            ok('a')
+        });
+        assert_eq!(result, Err(PhysicalSequenceError::Empty));
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn one_bad_key_rejects_whole_sequence_without_partial_word() {
+        let strokes = [
+            stroke(0x10, false),
+            stroke(0x11, false),
+            stroke(0x12, false),
+        ];
+        let mut calls = 0;
+        let result = translate_strokes(strokes, |scan_code, _, _| {
+            calls += 1;
+            match scan_code.value() {
+                0x10 => ok('a'),
+                0x11 => resolve_err(ResolveCharError::DeadKey),
+                _ => ok('z'),
+            }
+        });
+        assert_eq!(
+            result,
+            Err(PhysicalSequenceError::Key {
+                index: 1,
+                error: LetterKeyError::Translation(KeyStrokeCharError::Resolve(
+                    ResolveCharError::DeadKey
+                )),
+            })
+        );
+        assert_eq!(calls, 8, "клавиши после первой ошибки не обрабатываются");
+    }
+
+    #[test]
+    fn extended_and_plain_scan_codes_remain_distinct() {
+        let strokes = [stroke(0x1E, false), stroke(0x1E, true)];
+        let mut seen = Vec::new();
+        let result = translate_strokes(strokes, |scan_code, extended, _| {
+            seen.push((scan_code, extended));
+            ok(if extended { 'б' } else { 'а' })
+        });
+        assert_eq!(result, Ok("аб".to_string()));
+        let plain = ScanCode::new(0x1E).unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (plain, false),
+                (plain, false),
+                (plain, false),
+                (plain, false),
+                (plain, true),
+                (plain, true),
+                (plain, true),
+                (plain, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn stored_key_modifiers_do_not_affect_four_variants() {
+        let all_modifiers = Modifiers {
+            left_shift: true,
+            right_shift: true,
+            left_ctrl: true,
+            right_ctrl: true,
+            left_alt: true,
+            right_alt: true,
+            left_win: true,
+            right_win: true,
+            caps_lock: true,
+        };
+        let plain_sequence = physical_sequence(&[(0x10, false, Modifiers::default())]);
+        let modified_sequence = physical_sequence(&[(0x10, false, all_modifiers)]);
+
+        let mut plain_states = Vec::new();
+        let mut modified_states = Vec::new();
+        let plain_result = translate_strokes(plain_sequence.iter(), |_, _, state| {
+            plain_states.push(*state);
+            ok('a')
+        });
+        let modified_result = translate_strokes(modified_sequence.iter(), |_, _, state| {
+            modified_states.push(*state);
+            ok('a')
+        });
+
+        assert_eq!(plain_result, Ok("a".to_string()));
+        assert_eq!(modified_result, plain_result);
+        assert_eq!(modified_states, plain_states);
+        assert_eq!(
+            plain_states,
+            vec![
+                build_key_state(false, false),
+                build_key_state(true, false),
+                build_key_state(false, true),
+                build_key_state(true, true),
+            ]
+        );
+        for state in &plain_states {
+            for vk in [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN] {
+                assert_eq!(state[vk], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn layout_results_are_independent() {
+        let sequence = physical_sequence(&[(0x10, false, Modifiers::default())]);
+        let failed = translate_strokes(sequence.iter(), |_, _, _| {
+            resolve_err(ResolveCharError::NoCharacter)
+        });
+        let succeeded = translate_strokes(sequence.iter(), |_, _, _| ok('z'));
+        assert_eq!(
+            failed,
+            Err(PhysicalSequenceError::Key {
+                index: 0,
+                error: LetterKeyError::Translation(KeyStrokeCharError::Resolve(
+                    ResolveCharError::NoCharacter
+                )),
+            })
+        );
+        assert_eq!(succeeded, Ok("z".to_string()));
     }
 }
