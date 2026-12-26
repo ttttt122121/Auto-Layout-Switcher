@@ -22,6 +22,7 @@ pub mod input;
 pub mod key;
 pub mod keyed;
 pub mod modifier;
+pub mod physical_word;
 pub mod queue;
 pub mod raw_key;
 pub mod stream;

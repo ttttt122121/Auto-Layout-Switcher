@@ -24,6 +24,32 @@
 //! физическое событие. Key-up обновляет tracker, но никогда не даёт
 //! [`Step::Physical`].
 //!
+//! # Политики
+//!
+//! [`StreamPolicy::StrictKnown`] — политика по умолчанию, описанная выше:
+//! [`Step::Physical`] выдаётся только при достоверном состоянии модификаторов
+//! и не при удерживаемых Ctrl, Alt или Win; семантика D2.5.3a сохранена.
+//!
+//! [`StreamPolicy::DenyOnly`] — отдельная явно выбираемая best-effort
+//! политика для упрощённого разбора без требования глобального `Known`.
+//! [`Step::Physical`] выдаётся и при [`ModifierState::Uncertain`], пока не
+//! наблюдается запрет. Наблюдённое нажатие Ctrl, Alt или Win (включая
+//! стороны и общие VK) запрещает выдачу и инвалидирует текущее слово;
+//! соответствующее отпускание снимает запрет. Shift и CapsLock обычные буквы
+//! не запрещают. Injected-события, `VK_PACKET`, `VK_PROCESSKEY`, общие
+//! модификаторы и неверный `extended` переводят DenyOnly в fail-closed
+//! состояние до явного [`StreamProcessor::provide_snapshot`]; очередь
+//! `Overflowed`/`Corrupted` остаётся поглощающим терминальным состоянием.
+//!
+//! # Ограничение DenyOnly
+//!
+//! DenyOnly не может обнаружить модификатор, уже удерживаемый до установки
+//! hook, если его key-down не наблюдался. Это лишь best-effort фильтр, а не
+//! доказательство отпускания модификаторов; он допустим только потому, что
+//! этот этап не изменяет текст и не внедряет ввод. `GetAsyncKeyState` и
+//! Windows API не используются. `Debug` физических клавиш и счётчиков не
+//! раскрывает коды, scan codes, флаги и снимок модификаторов.
+//!
 //! # Неопределённость и Invalidate
 //!
 //! Каждый эпизод неопределённости (включая начальный `Uncertain`) выдаёт не
@@ -62,6 +88,18 @@ use crate::key::{
 use crate::modifier::{ModifierState, ModifierTracker, TrustedSnapshot};
 use crate::queue::{Consumer, Pop};
 use crate::raw_key::RawKeyEvent;
+
+/// Политика выдачи физических клавиш [`StreamProcessor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPolicy {
+    /// Строгая политика D2.5.3a (по умолчанию): требуется `Known` и нет
+    /// удерживаемых Ctrl, Alt или Win.
+    StrictKnown,
+    /// Best-effort политика D2.6a: физические клавиши выдаются и в
+    /// `Uncertain`, пока наблюдается запрет Ctrl/Alt/Win или fail-closed
+    /// состояние. Не является доказательством отпускания модификаторов.
+    DenyOnly,
+}
 
 /// Допустимое физическое нажатие клавиши в состоянии `Known`.
 ///
@@ -265,27 +303,99 @@ fn tracker_uncertain_reason(event: &RawKeyEvent) -> InvalidateReason {
     }
 }
 
+/// Причина fail-closed состояния DenyOnly для события; `None` — событие
+/// можно обрабатывать best-effort.
+fn deny_poison_reason(event: &RawKeyEvent) -> Option<InvalidateReason> {
+    let flags = event.flags();
+    if flags.injected || flags.lower_il_injected {
+        return Some(InvalidateReason::Injected);
+    }
+    match event.vk_code() {
+        VK_PACKET => return Some(InvalidateReason::Packet),
+        VK_PROCESSKEY => return Some(InvalidateReason::ProcessKey),
+        _ => {}
+    }
+    let vk = usize::from(event.vk_code());
+    if matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU) {
+        return Some(InvalidateReason::AmbiguousModifier);
+    }
+    let expected_extended = match vk {
+        VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_LMENU | VK_CAPITAL => Some(false),
+        VK_RCONTROL | VK_RMENU | VK_LWIN | VK_RWIN => Some(true),
+        _ => None,
+    };
+    if matches!(expected_extended, Some(expected) if flags.extended != expected) {
+        return Some(InvalidateReason::ExtendedMismatch);
+    }
+    None
+}
+
+/// Обновляет best-effort наблюдаемые модификаторы DenyOnly.
+fn update_deny_modifiers(modifiers: &mut Modifiers, caps_key_held: &mut bool, event: &RawKeyEvent) {
+    let down = !event.is_key_up();
+    match usize::from(event.vk_code()) {
+        VK_LSHIFT => modifiers.left_shift = down,
+        VK_RSHIFT => modifiers.right_shift = down,
+        VK_LCONTROL => modifiers.left_ctrl = down,
+        VK_RCONTROL => modifiers.right_ctrl = down,
+        VK_LMENU => modifiers.left_alt = down,
+        VK_RMENU => modifiers.right_alt = down,
+        VK_LWIN => modifiers.left_win = down,
+        VK_RWIN => modifiers.right_win = down,
+        VK_CAPITAL => {
+            if down {
+                if !*caps_key_held {
+                    modifiers.caps_lock = !modifiers.caps_lock;
+                    *caps_key_held = true;
+                }
+            } else {
+                *caps_key_held = false;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Автомат обработки событий из очереди.
 ///
 /// Не `Clone`; `Debug` не раскрывает коды клавиш и модификаторы.
 pub struct StreamProcessor {
+    policy: StreamPolicy,
     tracker: ModifierTracker,
     uncertain_notified: bool,
     blocked_notified: bool,
+    deny_poisoned: bool,
+    deny_modifiers: Modifiers,
+    deny_caps_key_held: bool,
     terminal: Option<TerminalCause>,
     counters: WorkerCounters,
 }
 
 impl StreamProcessor {
-    /// Создаёт автомат с начальным состоянием модификаторов `Uncertain`.
+    /// Создаёт автомат со строгой политикой [`StreamPolicy::StrictKnown`] и
+    /// начальным состоянием модификаторов `Uncertain`.
     pub fn new() -> Self {
+        Self::new_with_policy(StreamPolicy::StrictKnown)
+    }
+
+    /// Создаёт автомат с явно выбранной политикой.
+    pub fn new_with_policy(policy: StreamPolicy) -> Self {
         Self {
+            policy,
             tracker: ModifierTracker::new(),
             uncertain_notified: false,
             blocked_notified: false,
+            deny_poisoned: false,
+            deny_modifiers: Modifiers::default(),
+            deny_caps_key_held: false,
             terminal: None,
             counters: WorkerCounters::default(),
         }
+    }
+
+    /// Выбранная политика обработки.
+    pub fn policy(&self) -> StreamPolicy {
+        self.policy
     }
 
     /// Передаёт доверенный снимок модификаторов для будущего D2.5.3d.
@@ -300,6 +410,9 @@ impl StreamProcessor {
         self.tracker.set_trusted_snapshot(snapshot);
         self.uncertain_notified = false;
         self.blocked_notified = false;
+        self.deny_poisoned = false;
+        self.deny_modifiers = snapshot.modifiers;
+        self.deny_caps_key_held = snapshot.caps_key_held;
     }
 
     /// Текущее состояние модификаторов.
@@ -392,6 +505,13 @@ impl StreamProcessor {
     }
 
     fn process_event(&mut self, event: RawKeyEvent) -> Option<Step> {
+        match self.policy {
+            StreamPolicy::StrictKnown => self.process_event_strict(event),
+            StreamPolicy::DenyOnly => self.process_event_deny_only(event),
+        }
+    }
+
+    fn process_event_strict(&mut self, event: RawKeyEvent) -> Option<Step> {
         let was_known = self.tracker.is_known();
         let state = self.tracker.apply(&event);
         match state {
@@ -452,6 +572,57 @@ impl StreamProcessor {
                 }))
             }
         }
+    }
+
+    fn process_event_deny_only(&mut self, event: RawKeyEvent) -> Option<Step> {
+        if self.deny_poisoned {
+            return None;
+        }
+        if let Some(reason) = deny_poison_reason(&event) {
+            self.deny_poisoned = true;
+            self.deny_modifiers = Modifiers::default();
+            self.deny_caps_key_held = false;
+            self.blocked_notified = false;
+            self.uncertain_notified = false;
+            self.tracker.invalidate();
+            return Some(self.invalidate_step(reason));
+        }
+
+        // Tracker остаётся доступным для диагностики, но DenyOnly не гейтит по нему.
+        let _ = self.tracker.apply(&event);
+        let flags = event.flags();
+        update_deny_modifiers(
+            &mut self.deny_modifiers,
+            &mut self.deny_caps_key_held,
+            &event,
+        );
+
+        let blocked = modifiers_block_physical(&self.deny_modifiers, flags.alt_down);
+        if event.is_key_up() {
+            if !blocked {
+                self.blocked_notified = false;
+            }
+            return None;
+        }
+        if blocked {
+            if self.blocked_notified {
+                return None;
+            }
+            self.blocked_notified = true;
+            return Some(self.invalidate_step(InvalidateReason::ShortcutModifier));
+        }
+        self.blocked_notified = false;
+        let vk = event.vk_code();
+        if is_modifier_vk(vk) {
+            return None;
+        }
+        bump(&mut self.counters.physical_keys);
+        Some(Step::Physical(PhysicalKey {
+            vk_code: vk,
+            scan_code: event.scan_code(),
+            extended: flags.extended,
+            modifiers: self.deny_modifiers,
+        }))
     }
 }
 
@@ -1207,5 +1378,283 @@ mod tests {
             modifiers: Modifiers::default(),
         };
         assert_eq!(key.key_stroke(), None);
+    }
+
+    fn deny_only() -> StreamProcessor {
+        StreamProcessor::new_with_policy(StreamPolicy::DenyOnly)
+    }
+
+    #[test]
+    fn policy_defaults_to_strict_and_deny_only_is_explicit() {
+        assert_eq!(StreamProcessor::new().policy(), StreamPolicy::StrictKnown);
+        assert_eq!(
+            StreamProcessor::default().policy(),
+            StreamPolicy::StrictKnown
+        );
+        let processor = deny_only();
+        assert_eq!(processor.policy(), StreamPolicy::DenyOnly);
+        assert_eq!(processor.modifier_state(), ModifierState::Uncertain);
+        assert_eq!(processor.modifiers(), None);
+    }
+
+    #[test]
+    fn deny_only_emits_physical_keys_while_tracker_is_uncertain() {
+        let mut processor = deny_only();
+        let events = [down(0x41), down(0x42), up(0x41)];
+        let steps = poll_events(&mut processor, &events);
+        assert_eq!(
+            physical(&steps),
+            vec![
+                (0x41, 0x1E, false, Modifiers::default()),
+                (0x42, 0x1E, false, Modifiers::default()),
+            ]
+        );
+        assert_eq!(steps.len(), 2, "никаких Invalidate в обычном потоке");
+        assert_eq!(processor.modifier_state(), ModifierState::Uncertain);
+        assert_eq!(processor.counters().physical_keys(), 2);
+        assert_eq!(processor.counters().invalidates(), 0);
+        assert_eq!(processor.counters().events(), 3);
+    }
+
+    #[test]
+    fn deny_only_ctrl_alt_win_down_blocks_until_corresponding_key_up() {
+        let blocking = [
+            (VK_LCONTROL, false),
+            (VK_RCONTROL, true),
+            (VK_LMENU, false),
+            (VK_RMENU, true),
+            (VK_LWIN, true),
+            (VK_RWIN, true),
+        ];
+        for (vk, extended) in blocking {
+            let mut processor = deny_only();
+            let events = [
+                down(0x41),
+                modifier_event(vk, extended, false),
+                modifier_event(vk, extended, false),
+                down(0x58),
+                modifier_event(vk, extended, true),
+                down(0x42),
+            ];
+            let steps = poll_events(&mut processor, &events);
+            assert_eq!(
+                physical(&steps),
+                vec![
+                    (0x41, 0x1E, false, Modifiers::default()),
+                    (0x42, 0x1E, false, Modifiers::default()),
+                ],
+                "модификатор {vk:#x}"
+            );
+            assert_eq!(
+                steps[1],
+                Step::Invalidate(InvalidateReason::ShortcutModifier),
+                "модификатор {vk:#x}"
+            );
+            assert_eq!(steps.len(), 3, "модификатор {vk:#x}");
+            assert_eq!(processor.counters().physical_keys(), 2);
+            assert_eq!(processor.counters().invalidates(), 1);
+        }
+    }
+
+    #[test]
+    fn deny_only_overlapping_prohibited_modifiers_keep_deny_until_all_released() {
+        let mut processor = deny_only();
+        let events = [
+            modifier_event(VK_LCONTROL, false, false),
+            modifier_event(VK_LMENU, false, false),
+            down(0x41),
+            modifier_event(VK_LCONTROL, false, true),
+            down(0x42),
+            modifier_event(VK_LMENU, false, true),
+            down(0x43),
+        ];
+        let steps = poll_events(&mut processor, &events);
+        assert_eq!(
+            steps,
+            vec![
+                Step::Invalidate(InvalidateReason::ShortcutModifier),
+                Step::Physical(PhysicalKey {
+                    vk_code: 0x43,
+                    scan_code: 0x1E,
+                    extended: false,
+                    modifiers: Modifiers::default(),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn deny_only_shift_and_caps_lock_do_not_block_ordinary_letters() {
+        let mut processor = deny_only();
+        let events = [
+            modifier_event(VK_LSHIFT, false, false),
+            modifier_event(VK_CAPITAL, false, false),
+            down(0x41),
+            modifier_event(VK_CAPITAL, false, true),
+            down(0x42),
+            modifier_event(VK_LSHIFT, false, true),
+            down(0x43),
+        ];
+        let steps = poll_events(&mut processor, &events);
+        let keys = physical(&steps);
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0].0, 0x41);
+        assert!(keys[0].3.left_shift);
+        assert!(keys[0].3.caps_lock);
+        assert_eq!(keys[1].0, 0x42);
+        assert!(keys[1].3.left_shift);
+        assert!(keys[1].3.caps_lock);
+        assert_eq!(keys[2].0, 0x43);
+        assert!(!keys[2].3.left_shift);
+        assert!(keys[2].3.caps_lock);
+        assert!(steps
+            .iter()
+            .all(|step| !matches!(step, Step::Invalidate(_) | Step::Terminal(_))));
+        assert_eq!(processor.modifier_state(), ModifierState::Uncertain);
+    }
+
+    #[test]
+    fn deny_only_alt_down_flag_blocks_without_emitting_shortcut_key() {
+        let mut processor = deny_only();
+        let events = [
+            with_flags(0x41, LLKHF_ALTDOWN),
+            with_flags(0x42, LLKHF_ALTDOWN),
+            down(0x43),
+        ];
+        let steps = poll_events(&mut processor, &events);
+        assert_eq!(
+            steps,
+            vec![
+                Step::Invalidate(InvalidateReason::ShortcutModifier),
+                Step::Physical(PhysicalKey {
+                    vk_code: 0x43,
+                    scan_code: 0x1E,
+                    extended: false,
+                    modifiers: Modifiers::default(),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn deny_only_injected_packet_processkey_and_malformed_stay_fail_closed() {
+        let cases = [
+            (with_flags(0x42, LLKHF_INJECTED), InvalidateReason::Injected),
+            (
+                with_flags(0x42, LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED),
+                InvalidateReason::Injected,
+            ),
+            (down(VK_PACKET), InvalidateReason::Packet),
+            (down(VK_PROCESSKEY), InvalidateReason::ProcessKey),
+            (
+                hook(VK_CONTROL, 0x2A, 0),
+                InvalidateReason::AmbiguousModifier,
+            ),
+            (
+                hook(VK_LSHIFT, 0x2A, LLKHF_EXTENDED),
+                InvalidateReason::ExtendedMismatch,
+            ),
+        ];
+        for (bad, reason) in cases {
+            let mut processor = deny_only();
+            let steps = poll_events(&mut processor, &[down(0x41), bad, down(0x42)]);
+            assert_eq!(
+                steps,
+                vec![
+                    Step::Physical(PhysicalKey {
+                        vk_code: 0x41,
+                        scan_code: 0x1E,
+                        extended: false,
+                        modifiers: Modifiers::default(),
+                    }),
+                    Step::Invalidate(reason),
+                ]
+            );
+            let absorbed = poll_events(
+                &mut processor,
+                &[
+                    modifier_event(VK_LSHIFT, false, false),
+                    modifier_event(VK_LSHIFT, false, true),
+                    down(0x43),
+                    up(0x43),
+                ],
+            );
+            assert!(absorbed.is_empty(), "{reason:?}");
+
+            processor.provide_snapshot(snapshot(Modifiers::default()));
+            let recovered = poll_events(&mut processor, &[down(0x44)]);
+            assert_eq!(
+                physical(&recovered),
+                vec![(0x44, 0x1E, false, Modifiers::default())],
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deny_only_snapshot_seeds_held_prohibited_modifier_state() {
+        let mut processor = deny_only();
+        let held = Modifiers {
+            left_ctrl: true,
+            ..Modifiers::default()
+        };
+        processor.provide_snapshot(snapshot(held));
+        let steps = poll_events(
+            &mut processor,
+            &[
+                down(0x41),
+                modifier_event(VK_LCONTROL, false, true),
+                down(0x42),
+            ],
+        );
+        assert_eq!(
+            steps,
+            vec![
+                Step::Invalidate(InvalidateReason::ShortcutModifier),
+                Step::Physical(PhysicalKey {
+                    vk_code: 0x42,
+                    scan_code: 0x1E,
+                    extended: false,
+                    modifiers: Modifiers::default(),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn deny_only_terminal_states_never_revive_by_events_or_snapshot() {
+        for (terminal_pop, cause) in [
+            (Pop::Overflowed, TerminalCause::Overflowed),
+            (Pop::Corrupted, TerminalCause::Corrupted),
+        ] {
+            let mut processor = deny_only();
+            let sequence = [Pop::Event(down(0x41)), terminal_pop, Pop::Event(down(0x42))];
+            let mut index = 0;
+            let steps = processor.poll_pop(4, || {
+                let pop = sequence[index];
+                index += 1;
+                pop
+            });
+            assert_eq!(index, 2);
+            assert_eq!(steps.len(), 2);
+            assert!(matches!(steps[0], Step::Physical(_)));
+            assert_eq!(steps[1], Step::Terminal(cause));
+            assert!(processor.is_terminal());
+            assert_eq!(processor.terminal_cause(), Some(cause));
+
+            processor.provide_snapshot(snapshot(Modifiers::default()));
+            assert!(processor.is_terminal());
+            assert_eq!(processor.terminal_cause(), Some(cause));
+            assert_eq!(processor.modifier_state(), ModifierState::Uncertain);
+            assert_eq!(processor.counters().terminal_steps(), 1);
+
+            let mut calls = 0;
+            let later = processor.poll_pop(10, || {
+                calls += 1;
+                Pop::Event(down(0x43))
+            });
+            assert!(later.is_empty());
+            assert_eq!(calls, 0);
+        }
     }
 }
